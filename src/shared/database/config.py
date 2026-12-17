@@ -32,7 +32,7 @@ def _positive_int(name: str, default: int) -> int:
 
 @dataclass(frozen=True)
 class DatabaseSettings:
-    mode: Literal["sqlite", "postgresql"]
+    mode: Literal["sqlite", "postgresql", "d1"]
     sqlite_path: Path | None = None
     connection_url: str = ""
     host: str = ""
@@ -45,6 +45,7 @@ class DatabaseSettings:
     connect_timeout_seconds: int = 10
     application_name: str = "aitc-credit-investigation-backend"
     schema: str = "public"
+    d1_url: str = ""
 
     @classmethod
     def from_env(cls) -> "DatabaseSettings":
@@ -55,11 +56,12 @@ class DatabaseSettings:
             "postgres": "postgresql",
             "postgresql": "postgresql",
             "external": "postgresql",
+            "d1": "d1",
         }
         mode = mode_aliases.get(raw_mode)
         if mode is None:
             raise RuntimeError(
-                f"{DATABASE_MODE_ENV} must be sqlite or postgresql; received {raw_mode!r}."
+                f"{DATABASE_MODE_ENV} must be sqlite, postgresql or d1; received {raw_mode!r}."
             )
 
         if mode == "sqlite":
@@ -68,6 +70,13 @@ class DatabaseSettings:
             if not sqlite_path.is_absolute():
                 sqlite_path = PROJECT_ROOT / sqlite_path
             return cls(mode="sqlite", sqlite_path=sqlite_path.resolve())
+
+        if mode == "d1":
+            endpoint = _env("D1_DATABASE_URL", "http://broadinno-d1.internal/query")
+            parsed = urlparse(endpoint)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise RuntimeError("D1_DATABASE_URL must be an HTTP URL.")
+            return cls(mode="d1", d1_url=endpoint)
 
         connection_url = _env("DATABASE_URL")
         parsed_url = urlparse(connection_url) if connection_url else None
@@ -138,6 +147,8 @@ class DatabaseSettings:
         )
 
     def diagnostics(self) -> dict[str, object]:
+        if self.mode == "d1":
+            return {"mode": "d1", "endpointConfigured": bool(self.d1_url)}
         if self.mode == "sqlite":
             assert self.sqlite_path is not None
             exists = self.sqlite_path.exists()

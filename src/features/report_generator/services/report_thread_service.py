@@ -273,6 +273,26 @@ def add_report_thread_message(
     title = (existing or {}).get("title") or content[:80]
     state_values = _thread_state_values(state)
     with membership_transaction() as connection:
+        d1 = connection.settings.mode == "d1"
+        if d1:
+            # D1 batches are committed after the reads. The adapter verifies
+            # that no writer changed the read snapshot before committing.
+            current = connection.execute(
+                "SELECT user_id, updated_at FROM report_conversation_thread WHERE id = ?",
+                [thread_id],
+            ).fetchone()
+            if current and current["user_id"] != user_id:
+                raise PermissionError("報告對話不存在")
+            if (current["updated_at"] if current else None) != (existing or {}).get("updatedAt"):
+                raise ReportThreadConflict("這段報告對話已在其他視窗更新，請重新整理後再傳送")
+            trace_orders = {
+                row["kind"]: row["next_order"]
+                for row in connection.execute(
+                    "SELECT kind, MAX(sort_order) + 1 AS next_order "
+                    "FROM report_conversation_trace WHERE thread_id = ? GROUP BY kind",
+                    [thread_id],
+                )
+            }
         if existing:
             assignments = ", ".join(f"{column} = ?" for column in _THREAD_STATE_COLUMNS)
             cursor = connection.execute(
@@ -280,7 +300,7 @@ def add_report_thread_message(
                 "WHERE id = ? AND user_id = ? AND updated_at = ?",
                 [title, *state_values, now, thread_id, user_id, existing["updatedAt"]],
             )
-            if cursor.rowcount == 0:
+            if not d1 and cursor.rowcount == 0:
                 raise ReportThreadConflict("這段報告對話已在其他視窗更新，請重新整理後再傳送")
         else:
             try:
@@ -305,12 +325,14 @@ def add_report_thread_message(
         for kind, traces in (("llm", result.llmTraces), ("tool", result.toolUsages)):
             if not traces:
                 continue
-            next_order_row = connection.execute(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order "
-                "FROM report_conversation_trace WHERE thread_id = ? AND kind = ?",
-                [thread_id, kind],
-            ).fetchone()
-            next_order = next_order_row["next_order"]
+            if d1:
+                next_order = trace_orders.get(kind, 0)
+            else:
+                next_order = connection.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order "
+                    "FROM report_conversation_trace WHERE thread_id = ? AND kind = ?",
+                    [thread_id, kind],
+                ).fetchone()["next_order"]
             connection.executemany(
                 "INSERT INTO report_conversation_trace "
                 "(thread_id, kind, sort_order, payload_json, created_at) "
@@ -341,7 +363,7 @@ def save_report_docx_graph_trace(
              error_message[:1000] if error_message else None,
              thread_id, user_id, expected_updated_at],
         )
-        return cursor.rowcount > 0
+    return cursor.rowcount > 0
 
 
 def delete_report_thread(thread_id: str, user_id: str) -> bool:
@@ -350,6 +372,6 @@ def delete_report_thread(thread_id: str, user_id: str) -> bool:
             "DELETE FROM report_conversation_thread WHERE id = ? AND user_id = ?",
             [thread_id, user_id],
         )
-        return cursor.rowcount > 0
+    return cursor.rowcount > 0
 
 

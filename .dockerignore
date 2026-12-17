@@ -1,0 +1,7 @@
+*
+!app.py
+!requirements-container.txt
+!src/
+!src/**
+**/__pycache__
+**/.env*

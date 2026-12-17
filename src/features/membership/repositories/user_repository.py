@@ -197,8 +197,8 @@ class MembershipUserRepository(UserRepository):
                 """,
                 [*payload.values(), user_id],
             )
-            if cursor.rowcount == 0:
-                return None
+        if cursor.rowcount == 0:
+            return None
         return self.get_user_detail(user_id)
 
     def replace_user_roles(self, user_id: str, role_ids: list[str], organization_id: str | None) -> None:
@@ -241,7 +241,7 @@ class MembershipUserRepository(UserRepository):
                 """,
                 [*payload.values(), user_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def insert_notification(self, user_id: str, template_code: str, payload: dict[str, Any]) -> None:
         now = utc_now_iso()
@@ -285,7 +285,7 @@ class MembershipUserRepository(UserRepository):
                 """,
                 [now, now, user_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def username_or_email_exists(
         self,

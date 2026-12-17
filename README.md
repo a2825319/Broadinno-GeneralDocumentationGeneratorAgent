@@ -71,6 +71,25 @@ Render or another provider may supply one `DATABASE_URL` instead of
 
 Database passwords are read only from the environment and are excluded from startup diagnostics. Copy `.env.example` to `.env` for local development; never commit `.env`.
 
+### Cloudflare Containers with D1
+
+`wrangler.d1.jsonc` configures a separate Worker for the report and membership
+backend. Replace the D1 database name and UUID in its `DB` binding and set
+`CORS_ALLOW_ORIGINS` for the frontend. The container queries D1 through an
+internal outbound handler on the Worker.
+
+```bash
+npx wrangler d1 migrations apply DB --config wrangler.d1.jsonc --local
+npx wrangler d1 migrations apply DB --config wrangler.d1.jsonc --remote
+npx wrangler deploy --config wrangler.d1.jsonc --secrets-file .env.cloudflare.d1
+```
+
+The remote migration initializes an empty D1 database. Transfer existing
+PostgreSQL data separately if needed. Create an ignored `.env.cloudflare.d1`
+file with `OPENAI_API_KEY`, `MEMBERSHIP_JWT_SECRET`, and
+`MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD`. Passwords for existing accounts are
+preserved when the backend seeds missing records.
+
 ## Semantic Workflow Routing
 
 After question rewriting and scope classification, the chatbot uses its existing

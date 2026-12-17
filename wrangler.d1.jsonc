@@ -1,0 +1,53 @@
+// Replace the database name and UUID with the values from Cloudflare's D1 page.
+{
+  "name": "broadinno-report-backend-d1",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "CORS_ALLOW_ORIGINS": "https://broadinno-general-documentation-generator.pages.dev",
+    "DATABASE_MODE": "d1",
+    "OPENAI_MODEL_NAME": "gpt-6-luna"
+  },
+  "secrets": {
+    "required": [
+      "OPENAI_API_KEY",
+      "MEMBERSHIP_JWT_SECRET",
+      "MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD"
+    ]
+  },
+  "containers": [
+    {
+      "class_name": "ReportContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": {
+          "dockerfile": "./Dockerfile"
+        }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REPORT_CONTAINER",
+        "class_name": "ReportContainer"
+      }
+    ]
+  },
+  "exports": {
+    "ReportContainer": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "broadinnogeneraldocumentationgeneratoragentdb",
+      "database_id": "73f2f750-b6a7-460f-83a4-038226b1e47b",
+      "migrations_dir": "src/sql/migrations/d1"
+    }
+  ]
+}

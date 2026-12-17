@@ -109,11 +109,7 @@ class GroupRepository:
             )
             if master_user_id:
                 self._insert_member(connection, group_id, master_user_id, actor_user_id, now)
-            row = self._fetch_group(connection, group_id)
-            group = self._group_row(row) if row else {}
-            if group:
-                group["members"] = self._list_members(connection, group_id)
-        return group
+        return self._get_group_with_members(group_id) or {}
 
     def update_group(self, group_id: str, values: dict[str, Any], actor_user_id: str) -> dict[str, Any] | None:
         now = utc_now_iso()
@@ -137,27 +133,28 @@ class GroupRepository:
                     group_id,
                 ],
             )
-            if cursor.rowcount == 0:
-                return None
             if master_user_id:
-                active_member = connection.execute(
-                    """
-                    SELECT 1 FROM membership_group_member
-                    WHERE group_id = ? AND user_id = ? AND deleted_at IS NULL
-                    """,
-                    [group_id, master_user_id],
-                ).fetchone()
-                if active_member is None:
-                    self._insert_member(connection, group_id, master_user_id, actor_user_id, now)
+                self._insert_member(connection, group_id, master_user_id, actor_user_id, now)
+        if cursor.rowcount == 0:
+            return None
+        return self._get_group_with_members(group_id)
+
+    def _get_group_with_members(self, group_id: str) -> dict[str, Any] | None:
+        with get_membership_connection() as connection:
             row = self._fetch_group(connection, group_id)
-            group = self._group_row(row) if row else None
-            if group is not None:
-                group["members"] = self._list_members(connection, group_id)
-        return group
+            if row is None:
+                return None
+            return {**self._group_row(row), "members": self._list_members(connection, group_id)}
 
     def delete_group(self, group_id: str) -> bool:
         now = utc_now_iso()
         with membership_transaction() as connection:
+            d1 = connection.settings.mode == "d1"
+            if d1 and connection.execute(
+                "SELECT 1 FROM membership_group WHERE id = ? AND deleted_at IS NULL",
+                [group_id],
+            ).fetchone() is None:
+                return False
             cursor = connection.execute(
                 """
                 UPDATE membership_group
@@ -166,7 +163,7 @@ class GroupRepository:
                 """,
                 [now, now, group_id],
             )
-            if cursor.rowcount:
+            if d1 or cursor.rowcount:
                 connection.execute(
                     """
                     UPDATE membership_group_member
@@ -175,21 +172,13 @@ class GroupRepository:
                     """,
                     [now, now, group_id],
                 )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def add_members(self, group_id: str, user_ids: list[str], actor_user_id: str) -> None:
         now = utc_now_iso()
         with membership_transaction() as connection:
             for user_id in user_ids:
-                exists = connection.execute(
-                    """
-                    SELECT 1 FROM membership_group_member
-                    WHERE group_id = ? AND user_id = ? AND deleted_at IS NULL
-                    """,
-                    [group_id, user_id],
-                ).fetchone()
-                if exists is None:
-                    self._insert_member(connection, group_id, user_id, actor_user_id, now)
+                self._insert_member(connection, group_id, user_id, actor_user_id, now)
 
     def remove_member(self, group_id: str, user_id: str) -> bool:
         now = utc_now_iso()
@@ -202,7 +191,7 @@ class GroupRepository:
                 """,
                 [now, now, group_id, user_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def remove_members(self, group_id: str, user_ids: list[str]) -> bool:
         unique_user_ids = list(dict.fromkeys(user_ids))
@@ -285,9 +274,12 @@ class GroupRepository:
             INSERT INTO membership_group_member (
                 id, group_id, user_id, added_by_user_id,
                 created_at, updated_at, deleted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+            )
+            SELECT ?, ?, ?, ?, ?, ?, NULL
+            WHERE EXISTS (SELECT 1 FROM membership_group WHERE id = ? AND deleted_at IS NULL)
+            ON CONFLICT(group_id, user_id) WHERE deleted_at IS NULL DO NOTHING
             """,
-            [str(uuid.uuid4()), group_id, user_id, actor_user_id, now, now],
+            [str(uuid.uuid4()), group_id, user_id, actor_user_id, now, now, group_id],
         )
 
     def _fetch_group(self, connection: SQLAlchemyConnectionAdapter, group_id: str) -> DatabaseRow | None:

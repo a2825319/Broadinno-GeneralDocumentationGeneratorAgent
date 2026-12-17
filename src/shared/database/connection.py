@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import MetaData, Table, create_engine, event, inspect, text
 # 依資料庫方言建立支援衝突處理的 INSERT 語句
@@ -14,9 +14,16 @@ from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 from src.shared.database.config import DatabaseSettings, get_database_settings
 from src.shared.database.serialization import normalize_database_value
 
+if TYPE_CHECKING:
+    from src.shared.database.d1 import D1Connection
+
 
 class DatabaseIntegrityError(Exception):
     """Database-neutral constraint violation raised by SQLAlchemy."""
+
+
+class DatabaseWriteConflict(Exception):
+    """A concurrent operation changed data that a write depended on."""
 
 
 class DatabaseRow(dict[str, Any]):
@@ -319,6 +326,8 @@ def _database_url(settings: DatabaseSettings) -> URL:
     if settings.mode == "sqlite":
         assert settings.sqlite_path is not None
         return URL.create("sqlite+pysqlite", database=str(settings.sqlite_path))
+    if settings.mode == "d1":
+        raise ValueError("Use open_database_connection() for D1.")
     if settings.connection_url:
         raw_url = settings.connection_url
         if raw_url.startswith("postgres://"):
@@ -367,8 +376,12 @@ def _create_database_engine(resolved: DatabaseSettings) -> Engine:
 
 def open_database_connection(
     settings: DatabaseSettings | None = None,
-) -> SQLAlchemyConnectionAdapter:
+) -> SQLAlchemyConnectionAdapter | D1Connection:
     resolved = settings or get_database_settings()
+    if resolved.mode == "d1":
+        from src.shared.database.d1 import D1Connection
+
+        return D1Connection(resolved)
     connection = create_database_engine(resolved).connect()
     adapter = SQLAlchemyConnectionAdapter(connection, resolved)
     if resolved.mode == "postgresql":
@@ -388,9 +401,11 @@ def open_database_connection(
 
 
 def get_table_columns(
-    connection: SQLAlchemyConnectionAdapter,
+    connection: SQLAlchemyConnectionAdapter | D1Connection,
     table_name: str,
 ) -> set[str]:
+    if connection.settings.mode == "d1":
+        return {row["name"] for row in connection.table_info(table_name)}
     schema = connection.settings.schema if connection.dialect_name == "postgresql" else None
     return {
         column["name"]
@@ -402,19 +417,36 @@ def get_table_columns(
 
 
 def get_table_names(
-    connection: SQLAlchemyConnectionAdapter,
+    connection: SQLAlchemyConnectionAdapter | D1Connection,
     *,
     prefix: str = "",
 ) -> list[str]:
+    if connection.settings.mode == "d1":
+        names = [
+            row["name"]
+            for row in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        ]
+        return sorted(name for name in names if name.startswith(prefix))
     schema = connection.settings.schema if connection.dialect_name == "postgresql" else None
     names = inspect(connection._connection).get_table_names(schema=schema)
     return sorted(name for name in names if not prefix or name.startswith(prefix))
 
 
 def get_table_column_details(
-    connection: SQLAlchemyConnectionAdapter,
+    connection: SQLAlchemyConnectionAdapter | D1Connection,
     table_name: str,
 ) -> list[dict[str, Any]]:
+    if connection.settings.mode == "d1":
+        return [
+            {
+                "name": column["name"],
+                "column_type": column["type"],
+                "not_null": bool(column["notnull"]),
+                "default_value": column["dflt_value"],
+                "is_pk": bool(column["pk"]),
+            }
+            for column in connection.table_info(table_name)
+        ]
     schema = connection.settings.schema if connection.dialect_name == "postgresql" else None
     inspector = inspect(connection._connection)
     primary_keys = set(
@@ -437,12 +469,14 @@ def get_table_column_details(
 
 def database_storage_exists(settings: DatabaseSettings | None = None) -> bool:
     resolved = settings or get_database_settings()
-    if resolved.mode == "postgresql":
+    if resolved.mode in {"postgresql", "d1"}:
         return True
     return resolved.sqlite_path is not None and resolved.sqlite_path.is_file()
 
 
-def table_exists(connection: SQLAlchemyConnectionAdapter, table_name: str) -> bool:
+def table_exists(connection: SQLAlchemyConnectionAdapter | D1Connection, table_name: str) -> bool:
+    if connection.settings.mode == "d1":
+        return bool(connection.table_info(table_name))
     schema = connection.settings.schema if connection.dialect_name == "postgresql" else None
     return inspect(connection._connection).has_table(table_name, schema=schema)
 

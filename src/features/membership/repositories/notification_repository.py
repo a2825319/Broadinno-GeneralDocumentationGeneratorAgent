@@ -142,8 +142,8 @@ class NotificationRepository:
                 """,
                 [status, sent_at, error_message, now, outbox_id],
             )
-            if cursor.rowcount == 0:
-                return None
+        if cursor.rowcount == 0:
+            return None
         return self.get_outbox(outbox_id)
 
     def get_outbox(self, outbox_id: str) -> dict[str, Any] | None:

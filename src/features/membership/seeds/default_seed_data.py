@@ -1,3 +1,5 @@
+import os
+
 from src.features.membership.core.time import utc_now_iso
 from src.features.membership.core.password import PASSWORD_ALGORITHM, hash_password
 
@@ -10,6 +12,7 @@ SYSTEM_ADMIN_USER_ID = "user-system-admin"
 
 def default_seed_data() -> dict[str, list[dict[str, object]]]:
     now = utc_now_iso()
+    admin_password = os.getenv("MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD") or "Admin123!"
     return {
         "membership_organization_unit": [
             {
@@ -46,7 +49,7 @@ def default_seed_data() -> dict[str, list[dict[str, object]]]:
             {
                 "id": "credential-system-admin",
                 "user_id": SYSTEM_ADMIN_USER_ID,
-                "password_hash": hash_password("Admin123!"),
+                "password_hash": hash_password(admin_password),
                 "password_algorithm": PASSWORD_ALGORITHM,
                 "password_changed_at": now,
                 "must_change_password": 1,

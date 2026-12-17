@@ -111,11 +111,13 @@ class OrganizationRepository:
                 """,
                 [unit_id],
             ).fetchall()
+            if not subtree_rows:
+                return None
             cursor = connection.execute(
                 f"UPDATE membership_organization_unit SET {assignments} WHERE id = ? AND deleted_at IS NULL",
                 [*payload.values(), unit_id],
             )
-            if cursor.rowcount == 0:
+            if connection.settings.mode != "d1" and cursor.rowcount == 0:
                 return None
             subtree_paths = {unit_id: path}
             subtree_levels = {unit_id: level}
@@ -198,7 +200,7 @@ class OrganizationRepository:
                 WHERE organization_id IN ({placeholders}) AND deleted_at IS NULL
                 """,
                 [now, *unit_ids],
-            ).rowcount
+            )
             connection.execute(
                 f"""
                 UPDATE membership_user_role
@@ -248,11 +250,11 @@ class OrganizationRepository:
                 WHERE id IN ({placeholders}) AND deleted_at IS NULL
                 """,
                 [now, now, *unit_ids],
-            ).rowcount
-            return {
-                "deletedCount": deleted_count,
-                "detachedUserCount": detached_users,
-            }
+            )
+        return {
+            "deletedCount": deleted_count.rowcount,
+            "detachedUserCount": detached_users.rowcount,
+        }
 
     def list_positions(self, *, keyword: str = "", status_filter: str = "") -> list[dict[str, Any]]:
         where_sql, params = self._position_filter(keyword, status_filter)
@@ -312,8 +314,8 @@ class OrganizationRepository:
                 f"UPDATE membership_position SET {assignments} WHERE id = ? AND deleted_at IS NULL",
                 [*payload.values(), position_id],
             )
-            if cursor.rowcount == 0:
-                return None
+        if cursor.rowcount == 0:
+            return None
         return self.get_position(position_id)
 
     def delete_position(self, position_id: str) -> bool:
@@ -335,7 +337,7 @@ class OrganizationRepository:
                 """,
                 [now, now, position_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def code_exists(self, table_name: str, code: str, exclude_id: str | None = None) -> bool:
         params: list[Any] = [code]
@@ -397,7 +399,7 @@ class OrganizationRepository:
                 f"UPDATE {table_name} SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
                 [now, now, entity_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def _unit_filter(self, keyword: str, unit_type: str, status_filter: str) -> tuple[str, list[Any]]:
         clauses: list[str] = []

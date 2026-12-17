@@ -5,7 +5,9 @@ Email 驗證 token 流程。注意：實際寄信尚未完成串接，相關流�
 與 notification outbox 資料供測試或後續寄信 worker 使用。
 """
 
-from fastapi import Header, Request
+import os
+
+from fastapi import APIRouter, Header, Request
 
 from src.features.membership.api.base import create_membership_router
 from src.features.membership.core.auth_middleware import extract_bearer_token
@@ -31,6 +33,7 @@ membership_auth_router = create_membership_router(
     prefix="/api/membership/auth",
     tags=["membership-auth"],
 )
+self_service_router = APIRouter()
 
 
 def auth_service() -> AuthService:
@@ -99,7 +102,7 @@ async def list_sessions(authorization: str | None = Header(default=None)):
     return ok(auth_service().list_sessions(extract_bearer_token(authorization)))
 
 
-@membership_auth_router.post(
+@self_service_router.post(
     "/forgot-password",
     response_model=StandardResponse[ForgotPasswordResponse],
 )
@@ -113,7 +116,7 @@ async def forgot_password(payload: ForgotPasswordCommand, request: Request):
     )
 
 
-@membership_auth_router.post(
+@self_service_router.post(
     "/reset-password",
     response_model=StandardResponse[dict[str, bool]],
 )
@@ -126,7 +129,7 @@ async def reset_password(payload: ResetPasswordCommand, request: Request):
     ))
 
 
-@membership_auth_router.post(
+@self_service_router.post(
     "/email-verification/request",
     response_model=StandardResponse[EmailVerificationResponse],
 )
@@ -143,7 +146,7 @@ async def request_email_verification(
     )
 
 
-@membership_auth_router.post(
+@self_service_router.post(
     "/email-verification/verify",
     response_model=StandardResponse[dict[str, bool]],
 )
@@ -153,3 +156,7 @@ async def verify_email(payload: EmailVerificationCommand, request: Request):
         ip_address=request_ip(request),
         user_agent=request_user_agent(request),
     ))
+
+
+if os.getenv("MEMBERSHIP_SELF_SERVICE_ENABLED", "TRUE").strip().upper() == "TRUE":
+    membership_auth_router.include_router(self_service_router)

@@ -94,8 +94,8 @@ class RbacRepository:
                 f"UPDATE membership_role SET {assignments} WHERE id = ? AND deleted_at IS NULL",
                 [*payload.values(), role_id],
             )
-            if cursor.rowcount == 0:
-                return None
+        if cursor.rowcount == 0:
+            return None
         return self.get_role(role_id)
 
     def delete_role(self, role_id: str) -> bool:
@@ -109,7 +109,7 @@ class RbacRepository:
                 """,
                 [now, now, role_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0
 
     def list_permission_groups(self) -> list[dict[str, Any]]:
         return permission_group_rows()
@@ -161,6 +161,7 @@ class RbacRepository:
     def set_role_permissions(self, role_id: str, permission_ids: list[str]) -> list[str]:
         now = utc_now_iso()
         with membership_transaction() as connection:
+            columns = self._table_columns(connection, "membership_role_permission")
             connection.execute(
                 """
                 UPDATE membership_role_permission
@@ -169,7 +170,6 @@ class RbacRepository:
                 """,
                 [now, now, role_id],
             )
-            columns = self._table_columns(connection, "membership_role_permission")
             for permission_id in permission_ids:
                 payload = {
                     "id": f"role-permission-{role_id}-{permission_id}",

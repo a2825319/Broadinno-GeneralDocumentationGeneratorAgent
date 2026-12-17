@@ -165,4 +165,4 @@ class BaseRepository(Generic[ModelT]):
                 """,
                 [now, now, entity_id],
             )
-            return cursor.rowcount > 0
+        return cursor.rowcount > 0

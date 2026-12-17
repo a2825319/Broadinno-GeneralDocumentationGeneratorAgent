@@ -7,46 +7,18 @@ import logging
 from time import perf_counter
 from typing import List
 
-# import chromadb
 import uvicorn
 
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, Request
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# from src.features.chatbot.services.save_document_into_vectordb_service import establish_vector_data
-from src.features.chatbot.core.mappings.company_stock_code_array import CompanyStockCodeArray
 from fastapi.middleware.cors import CORSMiddleware
-
-# import LangChain lib
-from langchain_community.utilities import SQLDatabase
-from langchain_chroma import Chroma
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-
-# import type
-from src.features.chatbot.models.langgraph_state_types import OverallState
-
-# import graph
-from src.features.chatbot.core.agent.graph import graph
-from src.features.chatbot.core.agent.checkpointer import (
-    close_graph_checkpointer,
-    initialize_graph_checkpointer,
-)
 from src.shared.database.db_path import build_database_diagnostics
+from src.shared.database.connection import DatabaseWriteConflict
+from src.shared.database.config import get_database_settings
 
-# import api routers
-from src.features.chatbot.api.chatbot import chatbot_router
-from src.features.chatbot.api.chatbot_with_external import chatbot_with_external_router
-from src.features.chatbot.api.conversation_history import conversation_history_router
-from src.features.chatbot.api.document_upload import document_upload_router
-from src.features.report_generator.api.report_generator import report_generator_router
-from src.features.chatbot.api.warehouse_data import warehouse_data_router
-from src.features.chatbot.api.expert_knowledge import (
-    expert_knowledge_analysis_router,
-    expert_knowledge_anchor_router,
-    expert_knowledge_entries_router,
-)
 from src.features.membership.api.system_controller import membership_system_router
 from src.features.membership.api.auth_controller import membership_auth_router
 from src.features.membership.api.menu_controller import menu_router
@@ -56,6 +28,7 @@ from src.features.membership.api.organization_controller import organization_rou
 from src.features.membership.api.notification_controller import membership_admin_router
 from src.features.membership.api.group_controller import group_router
 from src.features.membership.core.exceptions import (
+    ConflictError,
     MembershipError,
     http_error_handler,
     membership_error_handler,
@@ -66,28 +39,57 @@ from src.features.membership.services.audit_retention_service import run_audit_r
 from src.features.membership.services.bootstrap_service import ensure_membership_infrastructure
 
 
-from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.messages import HumanMessage, AIMessage
-
-
 # 要開啟python專案時，都要下這個指令開啟該專案的虛擬環境
 # python3 -m venv venv
 # source venv/bin/activate
 
 
+def env_flag_enabled(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().upper() == "TRUE"
+
+
+d1_enabled = get_database_settings().mode == "d1"
+credit_chatbot_enabled = env_flag_enabled("CREDIT_CHATBOT_ENABLED", default=not d1_enabled)
+audit_retention_enabled = env_flag_enabled("AUDIT_RETENTION_ENABLED", default=not d1_enabled)
+if d1_enabled and (credit_chatbot_enabled or audit_retention_enabled):
+    raise RuntimeError("D1 mode supports the report and membership backend with audit archiving disabled.")
 app = FastAPI()
 app.middleware("http")(audit_http_middleware)
 api_router = APIRouter()
-api_router.include_router(chatbot_router)
-api_router.include_router(chatbot_with_external_router)
-api_router.include_router(conversation_history_router)
-api_router.include_router(document_upload_router)
-api_router.include_router(report_generator_router)
-api_router.include_router(warehouse_data_router)
-api_router.include_router(expert_knowledge_entries_router)
-api_router.include_router(expert_knowledge_anchor_router)
-api_router.include_router(expert_knowledge_analysis_router)
+
+if env_flag_enabled("REPORT_GENERATOR_ENABLED", default=True):
+    from src.features.report_generator.api.report_generator import report_generator_router
+
+    api_router.include_router(report_generator_router)
+
+if credit_chatbot_enabled:
+    from src.features.chatbot.api.chatbot import chatbot_router
+    from src.features.chatbot.api.chatbot_with_external import chatbot_with_external_router
+    from src.features.chatbot.api.conversation_history import conversation_history_router
+    from src.features.chatbot.api.document_upload import document_upload_router
+    from src.features.chatbot.api.expert_knowledge import (
+        expert_knowledge_analysis_router,
+        expert_knowledge_anchor_router,
+        expert_knowledge_entries_router,
+    )
+    from src.features.chatbot.api.warehouse_data import warehouse_data_router
+    from src.features.chatbot.core.agent.checkpointer import (
+        close_graph_checkpointer,
+        initialize_graph_checkpointer,
+    )
+
+    api_router.include_router(chatbot_router)
+    api_router.include_router(chatbot_with_external_router)
+    api_router.include_router(conversation_history_router)
+    api_router.include_router(document_upload_router)
+    api_router.include_router(warehouse_data_router)
+    api_router.include_router(expert_knowledge_entries_router)
+    api_router.include_router(expert_knowledge_anchor_router)
+    api_router.include_router(expert_knowledge_analysis_router)
+
 api_router.include_router(membership_system_router)
 api_router.include_router(membership_auth_router)
 api_router.include_router(rbac_router)
@@ -104,15 +106,27 @@ logger = logging.getLogger(__name__)
 audit_retention_scheduler_task: asyncio.Task | None = None
 
 
+@app.exception_handler(DatabaseWriteConflict)
+async def handle_database_write_conflict(request: Request, error: DatabaseWriteConflict):
+    return await membership_error_handler(request, ConflictError(str(error)))
+
+
+@app.get("/health", include_in_schema=False)
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.on_event("startup")
 async def start_audit_retention_scheduler() -> None:
     global audit_retention_scheduler_task
     ensure_membership_infrastructure()
-    initialize_graph_checkpointer()
-    audit_retention_scheduler_task = asyncio.create_task(
-        run_audit_retention_scheduler(),
-        name="audit-log-retention-scheduler",
-    )
+    if credit_chatbot_enabled:
+        initialize_graph_checkpointer()
+    if audit_retention_enabled:
+        audit_retention_scheduler_task = asyncio.create_task(
+            run_audit_retention_scheduler(),
+            name="audit-log-retention-scheduler",
+        )
 
 
 @app.on_event("shutdown")
@@ -123,14 +137,8 @@ async def stop_audit_retention_scheduler() -> None:
         with suppress(asyncio.CancelledError):
             await audit_retention_scheduler_task
         audit_retention_scheduler_task = None
-    close_graph_checkpointer()
-
-
-def env_flag_enabled(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().upper() == "TRUE"
+    if credit_chatbot_enabled:
+        close_graph_checkpointer()
 
 
 DEFAULT_CORS_ALLOW_ORIGINS = [
@@ -193,6 +201,10 @@ log_database_diagnostics()
 
 # Terminal chat mode
 async def terminal_chat():
+    from langchain_core.messages import HumanMessage
+
+    from src.features.chatbot.core.agent.graph import graph
+
     while True:
         user_input = input("You: ")
         if user_input.lower() in ("exit", "quit"):

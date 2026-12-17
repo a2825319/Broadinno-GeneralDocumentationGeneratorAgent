@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 
 from src.features.membership.core.auth_middleware import require_any_permission, require_permission
+from src.shared.database.connection import DatabaseWriteConflict
 from src.features.report_generator.services.domain_report_service import (
     DOCX_MIME_TYPE,
 )
@@ -72,7 +73,7 @@ def post_report_thread_message(
         return add_report_thread_message(thread_id, user["id"], command)
     except PermissionError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    except ReportThreadConflict as error:
+    except (ReportThreadConflict, DatabaseWriteConflict) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except InvalidReportRequest as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

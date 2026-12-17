@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+langchain-core
+langchain-openai
+langgraph
+python-docx
+markdown-it-py>=4,<5
+python-dotenv>=1,<2
+pydantic>=2,<3
+SQLAlchemy>=2.0,<3
+psycopg[binary]>=3.2,<4

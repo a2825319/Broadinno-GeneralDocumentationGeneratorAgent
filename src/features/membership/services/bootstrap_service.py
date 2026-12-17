@@ -470,9 +470,10 @@ def _rebuild_role_permission_code_table(connection: Any) -> None:
     )
 
 
-def _insert_role_permission_code(connection: Any, role_id: str, permission_code: str) -> int:
+def _upsert_role_permission_code(
+    connection: Any, role_id: str, permission_code: str, columns: set[str],
+) -> Any:
     now = utc_now_iso()
-    columns = _table_columns(connection, "membership_role_permission")
     payload: dict[str, Any] = {
         "id": f"role-permission-{role_id}-{permission_code}",
         "role_id": role_id,
@@ -486,48 +487,34 @@ def _insert_role_permission_code(connection: Any, role_id: str, permission_code:
         payload["created_at"] = now
     if "updated_at" in columns:
         payload["updated_at"] = now
-    column_names = list(payload.keys())
-    cursor = connection.upsert(
+    return connection.upsert(
         "membership_role_permission",
-        {column: payload[column] for column in column_names},
+        payload,
         conflict_columns=["role_id", "permission_code"],
         update_columns=["effect", "updated_at", "deleted_at"],
     )
-    return max(cursor.rowcount, 0)
+
+
+def _insert_role_permission_code(connection: Any, role_id: str, permission_code: str) -> int:
+    columns = _table_columns(connection, "membership_role_permission")
+    return max(_upsert_role_permission_code(connection, role_id, permission_code, columns).rowcount, 0)
 
 
 def seed_membership_data() -> dict[str, int]:
     seed_data = default_seed_data()
-    inserted_counts: dict[str, int] = {}
+    results: dict[str, list[Any]] = {}
     with membership_transaction() as connection:
+        columns = _table_columns(connection, "membership_role_permission")
         for table_name, rows in seed_data.items():
-            inserted_counts[table_name] = 0
-            for row in rows:
-                columns = list(row.keys())
-                cursor = connection.insert_do_nothing(
-                    table_name,
-                    {column: row[column] for column in columns},
-                )
-                inserted_counts[table_name] += max(cursor.rowcount, 0)
+            results[table_name] = [connection.insert_do_nothing(table_name, row) for row in rows]
 
+        permissions = results.setdefault("membership_role_permission", [])
         for permission_code in all_permission_codes():
-            inserted_counts["membership_role_permission"] = (
-                inserted_counts.get("membership_role_permission", 0)
-                + _insert_role_permission_code(connection, "role-super-admin", permission_code)
-            )
-        default_user_permissions = [
-            permission_code
-            for permission_code in all_permission_codes()
-            if permission_code.startswith("credit-ai.")
-            or permission_code.startswith("report-generator.")
-        ]
-        for permission_code in default_user_permissions:
-            inserted_counts["membership_role_permission"] = (
-                inserted_counts.get("membership_role_permission", 0)
-                + _insert_role_permission_code(connection, DEFAULT_USER_ROLE_ID, permission_code)
-            )
+            permissions.append(_upsert_role_permission_code(connection, "role-super-admin", permission_code, columns))
+            if permission_code.startswith(("credit-ai.", "report-generator.")):
+                permissions.append(_upsert_role_permission_code(connection, DEFAULT_USER_ROLE_ID, permission_code, columns))
 
-    return inserted_counts
+    return {table: sum(max(result.rowcount, 0) for result in cursors) for table, cursors in results.items()}
 
 
 def reset_membership_seed_data() -> dict[str, Any]:
@@ -568,6 +555,13 @@ def ensure_feature_schemas() -> None:
 
 
 def ensure_membership_infrastructure() -> dict[str, Any]:
+    if get_database_settings().mode == "d1":
+        with get_membership_connection() as connection:
+            if not table_exists(connection, "app_write_revision") or connection.execute(
+                "SELECT version FROM app_write_revision WHERE id = 1"
+            ).fetchone() is None:
+                raise RuntimeError("Apply the D1 migrations before starting the report backend.")
+        return {"seedCounts": seed_membership_data()}
     apply_membership_migration()
     ensure_feature_schemas()
     seed_counts = seed_membership_data()

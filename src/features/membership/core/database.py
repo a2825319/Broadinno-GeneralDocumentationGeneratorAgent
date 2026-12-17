@@ -13,6 +13,8 @@ def get_membership_connection() -> Any:
 def membership_transaction() -> Iterator[Any]:
     connection = get_membership_connection()
     try:
+        if connection.settings.mode == "d1":
+            connection.begin_write_transaction()
         yield connection
         connection.commit()
     except Exception:
