@@ -6,7 +6,7 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "CORS_ALLOW_ORIGINS": "https://broadinno-general-documentation-generator.pages.dev",
+    "CORS_ALLOW_ORIGINS": "https://broadinno-general-documentation-generator.pages.dev,https://demo.broadinno.com.tw",
     "DATABASE_MODE": "d1",
     "OPENAI_MODEL_NAME": "gpt-6-luna"
   },

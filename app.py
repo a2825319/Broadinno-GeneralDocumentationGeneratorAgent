@@ -27,6 +27,7 @@ from src.features.membership.api.user_controller import membership_user_router
 from src.features.membership.api.organization_controller import organization_router
 from src.features.membership.api.notification_controller import membership_admin_router
 from src.features.membership.api.group_controller import group_router
+from src.features.workspace.api import create_workspace_router
 from src.features.membership.core.exceptions import (
     ConflictError,
     MembershipError,
@@ -54,13 +55,14 @@ def env_flag_enabled(name: str, default: bool = False) -> bool:
 d1_enabled = get_database_settings().mode == "d1"
 credit_chatbot_enabled = env_flag_enabled("CREDIT_CHATBOT_ENABLED", default=not d1_enabled)
 audit_retention_enabled = env_flag_enabled("AUDIT_RETENTION_ENABLED", default=not d1_enabled)
+report_generator_enabled = env_flag_enabled("REPORT_GENERATOR_ENABLED", default=True)
 if d1_enabled and (credit_chatbot_enabled or audit_retention_enabled):
     raise RuntimeError("D1 mode supports the report and membership backend with audit archiving disabled.")
-app = FastAPI()
+app = FastAPI(title="通用報告平台")
 app.middleware("http")(audit_http_middleware)
 api_router = APIRouter()
 
-if env_flag_enabled("REPORT_GENERATOR_ENABLED", default=True):
+if report_generator_enabled:
     from src.features.report_generator.api.report_generator import report_generator_router
 
     api_router.include_router(report_generator_router)
@@ -98,6 +100,10 @@ api_router.include_router(membership_user_router)
 api_router.include_router(organization_router)
 api_router.include_router(membership_admin_router)
 api_router.include_router(group_router)
+api_router.include_router(create_workspace_router(
+    chat_enabled=credit_chatbot_enabled,
+    reports_enabled=report_generator_enabled,
+))
 app.include_router(api_router)
 app.add_exception_handler(MembershipError, membership_error_handler)
 app.add_exception_handler(HTTPException, http_error_handler)
