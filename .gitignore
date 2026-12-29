@@ -231,3 +231,6 @@ __marimo__/
 *.mmd
 /src/features/chatbot/services/xbrl_dictionary_splits/
 /src/features/chatbot/services/xbrl_mapping/
+
+# Generated reports and exports
+/output/
