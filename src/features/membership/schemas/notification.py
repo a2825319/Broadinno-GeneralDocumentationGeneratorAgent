@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.features.membership.schemas.common import ReportCounts
+
 
 NotificationStatus = Literal["PENDING", "SENT", "FAILED"]
 
@@ -89,6 +91,28 @@ class AuditRetentionResponse(BaseModel):
     lastArchiveFilename: str
     lastError: str
     updatedAt: str
+
+
+class MemberReportUsage(BaseModel):
+    id: str
+    username: str
+    displayName: str
+    status: str
+    plan: Literal["FREE", "PAID"]
+    used: ReportCounts
+    remaining: ReportCounts
+
+
+class AdminReportUsageResponse(BaseModel):
+    day: str
+    resetsAt: str
+    plans: dict[str, ReportCounts]
+    total: int
+    usedMembers: int
+    used: ReportCounts
+    page: int
+    pageSize: int
+    users: list[MemberReportUsage]
 
 
 class AdminDashboardResponse(BaseModel):

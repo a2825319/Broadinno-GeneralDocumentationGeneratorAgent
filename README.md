@@ -1,20 +1,134 @@
-# CreditInvestigationChatBotPython
+# Broadinno General Documentation Generator Backend
 
-This project is a backend server for a Credit Investigation ChatBot, implemented in Python 3.
+FastAPI backend for report generation, membership and role management, and the
+authenticated workspace. Local Python setups can also run the credit investigation chatbot.
+For the hosted report and membership backend, see [Cloudflare Containers 部署](#cloudflare-containers-部署).
 
 ## Setup
 
-1. **Install dependencies:**
-   ```bash
-   make setup
-   ```
+Use Python 3.10 or later and run `make start` from the backend root to create
+`venv`, install the `pyproject.toml` dependencies, and start `app.py`. Once
+dependencies are installed, use `make run` to start the app. The default local
+URL is `http://localhost:3009`, with API docs at `/docs` and a health check at
+`/health`.
 
-2. **Run the server:**
-   ```bash
-   make start
-    ```
+## 登入與註冊使用 Cloudflare Turnstile
 
-If you want a single command similar to `package.json` scripts, use the included `Makefile`. `make start` will create `venv`, install the project and its `pyproject.toml` dependencies in editable mode, then run `app.py`. If dependencies are already installed and you only want to start the app, use `make run`.
+兩個表單每次送出都要附上 `turnstileToken`。前端從 `GET /api/membership/auth/turnstile`
+取得公開 Site Key。後端先呼叫 [Siteverify](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/)，
+驗證成功才會檢查密碼、建立會員或寄信。驗證服務無法連線時會拒絕提交。
+
+### 本機
+
+在本機後端私有的 `.env` 加入 `TURNSTILE_LOCAL_TEST=true`，不要同時填入正式金鑰。
+重啟 FastAPI，將前端 `NEXT_PUBLIC_BACKEND_API_BASE_URL` 設為 `http://localhost:3009`。
+此模式僅供本機回環連線使用，請勿透過公開代理或 tunnel 分享。
+[官方測試元件](https://developers.cloudflare.com/turnstile/troubleshooting/testing/)會顯示測試提示並自動通過，
+沒有正式的防機器人效果。要測試正式規則，請用獨立開發元件配置下方兩個金鑰，並設定對應的前端來源。
+
+### 正式環境
+
+1. 在 [Cloudflare Turnstile 控制台](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
+   新增一個 Managed 元件，在 Hostname Management 加入實際前端主機名稱 `demo.broadinno.com.tw`。
+   若也使用預設 Pages 網域，加入 `broadinno-general-documentation-generator.pages.dev`。
+   正式元件不要加入 localhost。Worker 的 `CORS_ALLOW_ORIGINS` 應包含這些 HTTPS 來源。
+2. 將元件的 Site Key 和 Secret Key 分別存為目標 Worker 的 `TURNSTILE_SITE_KEY`、
+   `TURNSTILE_SECRET_KEY`，參考[設定 Worker secrets](#首次設定或更新-worker-secrets)。
+   請勿把 Secret Key 放在前端、版本庫或日誌。Worker 固定關閉本機測試模式。
+3. 配合更新前端與後端。舊版表單缺少驗證欄位會收到 422。
+   正式站驗證回應的主機名稱須符合已設定的前端來源，action 須符合 `login` 或 `register`。
+   用瀏覽器分別驗證註冊與登入，確認失敗後可重新驗證。
+
+## 註冊信與帳號驗證
+
+新會員在 `/register` 註冊後，須點選信中的驗證連結才能登入。管理員在
+「系統管理 → 會員帳號 → 會員帳號管理」檢視待驗證、寄送失敗與已驗證的會員，
+並可補寄。既有帳號與管理員建立的帳號保留原登入方式。
+
+### 本機 FastAPI 使用 Cloudflare REST API
+
+直接執行 `make run` 時，註冊、會員補寄和管理員補寄會呼叫
+[Cloudflare Email Sending REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/)。
+在本機專案根目錄的 `.env` 設定以下三項，並保持 `REGISTRATION_EMAIL_URL` 未設定。
+
+```dotenv
+CLOUDFLARE_EMAIL_ACCOUNT_ID=
+CLOUDFLARE_EMAIL_API_TOKEN=
+MEMBERSHIP_PUBLIC_ORIGIN=http://localhost:3000
+```
+
+使用寄件網域所屬的 Cloudflare Account ID 和限定該帳戶、具備
+[Email Sending Write 權限](https://developers.cloudflare.com/api/email-sending/methods/send/)的 API Token。
+Token 只放在本機 FastAPI 的環境變數或私有 `.env`，不要放在前端或 Worker 設定檔。
+寄件人固定為 `noreply@notify.broadinno.com.tw`，本機也需要完成下方的寄件網域設定。
+
+更新 `.env` 後重新啟動 FastAPI。已註冊者可在 `/verify-email` 申請補寄。
+預設連結會開啟 `http://localhost:3000/verify-email`，請在執行前端的電腦上點選。
+若使用其他裝置，請改用連到同一套本機 API 的可信 HTTPS 前端來源。
+REST 回應須有 `message_id`，且收件人在 `delivered` 或 `queued` 清單內才會記為已受理。
+退信、受抑制的收件人或缺少設定會記為寄送失敗。
+
+### 雲端容器使用 Cloudflare Workers
+
+Worker 會為容器注入內部 `REGISTRATION_EMAIL_URL`，優先使用 `env.EMAIL.send()`。
+雲端不需要本機的寄信 Token。任一途徑逾時或失敗時都不會切換寄送途徑，以免重複寄信。
+部署前請依序確認以下項目。
+
+1. 依 [Cloudflare Email Sending 設定](https://developers.cloudflare.com/email-service/get-started/send-emails/)
+   確認 `notify.broadinno.com.tw` 已啟用寄送並通過 DNS 驗證。
+   [Workers Free](https://developers.cloudflare.com/email-service/platform/pricing/) 只能寄給帳戶內已驗證的收件人，
+   對一般註冊會員發信需使用 Workers Paid。
+2. 兩份 Wrangler 設定的 [send_email](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/)
+   都綁定為 `EMAIL`，寄件人限 `noreply@notify.broadinno.com.tw`。確認
+   `MEMBERSHIP_PUBLIC_ORIGIN` 為實際前端 HTTPS 來源，預設 `https://demo.broadinno.com.tw`，
+   不附路徑或尾斜線。變更來源時也要更新 `CORS_ALLOW_ORIGINS`。前端須支援直接開啟 `/verify-email`，
+   並將 `NEXT_PUBLIC_BACKEND_API_BASE_URL` 指向同一套會員 API。
+3. D1 先依[部署流程](#首次部署或新增-d1-migration)套用至
+   [0003_registration_email.sql](src/sql/migrations/d1/0003_registration_email.sql)，
+   SQLite 啟動時自動套用至 V1.16，PostgreSQL 至 V1.18。部署相符的 Worker、容器與前端版本。
+4. 用自己可收信的測試帳號確認登入先被拒絕，收到信並點擊後可登入，重開舊連結會被拒絕。
+   若 Cloudflare 已受理但沒收到信，請檢查垃圾信件匣與 Cloudflare 寄送紀錄。
+
+[註冊驗證 API、限流與本機測試](src/features/membership/README.md#註冊信驗證流程)
+
+## 報告方案與每日額度
+
+在前端 `/pricing` 比較方案、查詢今日剩餘額度或申請升級。報告產生器位於
+`/report-generator`。新舊會員初始方案皆為 FREE，原有的角色與報告權限仍然生效。
+
+| 使用身分 | 每日對話修改 | 每日產生報告 |
+| --- | ---: | ---: |
+| FREE 會員 | 50 | 5 |
+| 付費會員 | 10,000 | 1,000 |
+
+- 每次成功送出報告需求、提問、補充或修改計一次。一般及串流 DOCX 共用報告額度。
+  後端在呼叫模型前先預扣，處理失敗時退回。超額回傳 HTTP 429 和 `REPORT_QUOTA_EXCEEDED`。
+  每日台北時間 00:00 換日。跨日完成的工作計入開始日，刪除對話、換裝置或升級不會重設會員用量。
+- 未登入時只能透過 `GET /api/report-generator/plans` 比較會員方案。使用報告產生器、
+  查詢個人額度與讀取對話都需要登入並具備 `report-generator.create` 權限。
+  額度按會員帳號計算。舊訪客對話保留在資料庫，不會併入會員帳號。
+- 會員送出升級申請後，具備會員管理讀寫權限的管理員在「會員帳號管理 → 待審核升級申請」
+  核對會員與線下付款後核准，或退回申請。管理員不可核准自己的申請。
+  核准即生效，直到管理員調回 FREE。系統沒有自動收款、續費或到期機制。
+  稽核紀錄可依 `report.plan.request`、`report.plan.approve`、`report.plan.decline` 和
+  `report.plan.downgrade` 查詢。
+- 報告方案資料表由 SQLite 與 PostgreSQL 的 V1.15 建立。部分 PostgreSQL 資料庫已將
+  V1.15、V1.16 用於文件版本及對話追蹤。V1.17、V1.18 會補齊方案、額度與註冊驗證結構，
+  並保留原有資料和遷移紀錄。D1 也需套用
+  [0002_report_plans.sql](src/sql/migrations/d1/0002_report_plans.sql)，詳見[部署流程](#首次部署或新增-d1-migration)。
+
+執行 `venv/bin/python -m unittest discover -s tests/unit/report_generator -v` 可在暫存資料庫驗證額度與審核。
+
+### 管理員查看今日用量
+
+具備 `membership.read` 權限的管理員可在「系統管理 → 管理總覽」查看今日使用人數、
+對話修改次數與報告產生次數。點選「查看全部用量」或左側「今日剩餘額度用量區」，
+可依姓名、帳號、電子信箱與方案篩選，並查看各會員的已用次數、方案上限及剩餘額度。
+統計涵蓋所有符合篩選條件且未刪除的會員，含停用帳號，依台北時間換日。
+降級後保留當日已用次數，剩餘額度最低為 0。
+
+唯讀 API `GET /api/membership/admin/report-usage` 支援 `keyword`、`plan`（FREE 或 PAID）、
+`page` 和 `pageSize`（預設 20，最多 100）。統計包含全部符合條件的分頁。
 
 ## LLM Provider
 
@@ -23,7 +137,7 @@ The backend uses `src/features/chatbot/core/providers/chat_openAI_provider.py` a
 ```bash
 LLM_PROVIDER=openai
 OPENAI_API_KEY=your-openai-api-key
-OPENAI_MODEL_NAME=gpt-5-mini
+OPENAI_MODEL_NAME=gpt-6-luna
 ```
 
 To use an OpenAI-compatible local LLM server, switch only the environment variables:
@@ -69,26 +183,167 @@ Render or another provider may supply one `DATABASE_URL` instead of
 `DATABASE_PASSWORD`. `DATABASE_MODE=postgresql` is still required. Explicit
 `DATABASE_SSLMODE` and `DATABASE_SCHEMA` settings continue to apply.
 
-Database passwords are read only from the environment and are excluded from startup diagnostics. Copy `.env.example` to `.env` for local development; never commit `.env`.
+Database passwords are read from the environment and are excluded from startup
+diagnostics. For local Python development, put the settings in an ignored
+`.env` file at the backend root.
 
-### Cloudflare Containers with D1
+## Cloudflare Containers 部署
 
-`wrangler.d1.jsonc` configures a separate Worker for the report and membership
-backend. Replace the D1 database name and UUID in its `DB` binding and set
-`CORS_ALLOW_ORIGINS` for the frontend. The container queries D1 through an
-internal outbound handler on the Worker.
+### 日常更新 D1 容器
+
+修改後端程式、依賴、Dockerfile、Worker 或 CORS 設定後，啟動 Docker Desktop
+或相容的 Docker engine，然後在後端專案根目錄執行
 
 ```bash
-npx wrangler d1 migrations apply DB --config wrangler.d1.jsonc --local
+npx wrangler deploy --config wrangler.d1.jsonc
+```
+
+此指令部署 `broadinno-report-backend-d1-jr`，Wrangler 會用目前的本機檔案建置容器映像、
+上傳到 Cloudflare Registry，並部署 Worker 和新版映像設定。它會讀取尚未提交的檔案，
+實際打包內容依 [Dockerfile](Dockerfile) 和 [.dockerignore](.dockerignore) 而定。
+後端程式由 `app.py` 和 `src/` 複製到映像，Python 容器依賴由
+`requirements-container.txt` 安裝。日常更新沿用既有的 D1 資料與 Worker secrets。
+參考 [Cloudflare 容器部署文件](https://developers.cloudflare.com/containers/guides/deploy/)。
+
+第一次在這台電腦部署時，先安裝 Node.js LTS 與 npm，並確認 Docker 和 Cloudflare 登入狀態。
+
+```bash
+docker info
+npx wrangler login
+npx wrangler whoami
+```
+
+### 選擇 Worker 和資料庫
+
+用 `--config` 指定要部署的 Worker。若更新的是 PostgreSQL Worker，執行
+`npx wrangler deploy --config wrangler.postgresql.jsonc`。
+
+| 設定檔 | Worker | 資料庫 |
+|---|---|---|
+| [wrangler.d1.jsonc](wrangler.d1.jsonc) | `broadinno-report-backend-d1-jr` | Cloudflare D1，透過 Worker 的 `DB` binding 查詢 |
+| [wrangler.postgresql.jsonc](wrangler.postgresql.jsonc) | `broadinno-report-backend` | 外部 PostgreSQL，透過 `DATABASE_URL` 連線 |
+
+兩份設定共用 [cloudflare/worker.mjs](cloudflare/worker.mjs) 和 [Dockerfile](Dockerfile)。
+Worker 啟動 FastAPI 容器並等 `/health` 通過後才轉送請求。容器提供報告、會員和工作台功能，
+Dockerfile 會停用徵信聊天機器人、稽核歸檔與會員自助驗證／密碼重設。
+D1 Worker 的 `CORS_ALLOW_ORIGINS` 已包含 Cloudflare Pages 前端和 `https://demo.broadinno.com.tw`。
+要追加前端網域時，填入包含協定的來源，例如 `https://demo.broadinno.com.tw`，以逗號分隔多個來源，
+再部署 D1 Worker。路徑和查詢參數不屬於來源。
+
+### 首次部署或新增 D1 migration
+
+新環境先在 Cloudflare 建立 D1 資料庫，再把 `database_name` 和 `database_id`
+填入 `wrangler.d1.jsonc` 的 `DB` binding。首次部署或新增 [D1 migration](src/sql/migrations/d1) 時，
+先確認待套用的 migration，再套用到遠端 D1 並部署使用新 schema 的程式。
+
+```bash
+npx wrangler d1 migrations list DB --config wrangler.d1.jsonc --remote
 npx wrangler d1 migrations apply DB --config wrangler.d1.jsonc --remote
+```
+
+FastAPI 啟動時會檢查 D1 schema 並補齊預設會員資料，既有帳號會保留原密碼。
+若從 PostgreSQL 搬到 D1，既有資料需另外移轉。PostgreSQL Worker 由 FastAPI 在啟動時套用 PostgreSQL migration。
+參考 [D1 migration 文件](https://developers.cloudflare.com/d1/reference/migrations/)。
+
+### 首次設定或更新 Worker secrets
+
+首次設定 D1 Worker 時，在專案根目錄建立由 Git 忽略的 `.env.cloudflare.d1`，
+填入 `OPENAI_API_KEY`、`MEMBERSHIP_JWT_SECRET`、`MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD`、
+`TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，
+再將檔案隨部署上傳。日後要更新 secrets，檔案可以只放需要更新的值。
+
+```bash
 npx wrangler deploy --config wrangler.d1.jsonc --secrets-file .env.cloudflare.d1
 ```
 
-The remote migration initializes an empty D1 database. Transfer existing
-PostgreSQL data separately if needed. Create an ignored `.env.cloudflare.d1`
-file with `OPENAI_API_KEY`, `MEMBERSHIP_JWT_SECRET`, and
-`MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD`. Passwords for existing accounts are
-preserved when the backend seeds missing records.
+PostgreSQL Worker 的首次部署要在 `.env.cloudflare` 填入上述五項與 `DATABASE_URL`。
+
+```bash
+npx wrangler deploy --config wrangler.postgresql.jsonc --secrets-file .env.cloudflare
+```
+
+參考 [Wrangler deploy 選項](https://developers.cloudflare.com/workers/wrangler/commands/workers/#deploy)。
+
+### 確認新版容器已啟動
+
+兩份設定都採用 `scheduling_policy: "durable_object"`。部署成功後，執行中的容器會繼續使用
+啟動時的映像與環境變數。Worker 設定的閒置時間為 2 分鐘。等舊容器閒置到停止後，
+下一個請求才會用新版映像和設定啟動容器。持續流量或定期呼叫 `/health` 可能讓舊容器繼續執行。
+若需要在持續有流量時換版，須由 Durable Object 實作停止舊容器並啟動新版的流程。
+`--containers-rollout=immediate` 只適用於 `default` 排程。
+參考 [命名映像更新](https://developers.cloudflare.com/containers/guides/image-management/#roll-out-a-named-image-update)
+和 [Cloudflare 容器更新模式](https://developers.cloudflare.com/containers/configuration/rollouts/)。
+
+`deployments list` 可確認 Worker 部署紀錄。等容器換版後，再用 `/health` 確認
+FastAPI 回傳 `{"status":"ok"}`，並驗證這次變更的功能。若部署到其他帳號，換成部署指令輸出的網址。
+
+```bash
+npx wrangler deployments list --config wrangler.d1.jsonc
+curl -fsS --max-time 60 'https://broadinno-report-backend-d1-jr.leonlin6.workers.dev/health'
+```
+
+如果這次改的是 CORS，從 `demo.broadinno.com.tw` 模擬登入預檢，應回 `200` 並帶有
+`Access-Control-Allow-Origin: https://demo.broadinno.com.tw`。
+
+```bash
+curl -i --max-time 60 -X OPTIONS \
+  -H 'Origin: https://demo.broadinno.com.tw' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type' \
+  'https://broadinno-report-backend-d1-jr.leonlin6.workers.dev/api/membership/auth/login'
+```
+
+若冷啟動後仍發生錯誤，可用 `npx wrangler tail --config wrangler.d1.jsonc`
+查看 Worker 日誌，並在 Cloudflare Dashboard 查容器狀態和日誌。
+
+### 追蹤 D1 API 的回應時間
+
+部署 D1 Worker 並等新版容器啟動後，在瀏覽器 Network 選一筆 API 請求，複製回應標頭
+`X-Request-Timing-ID`。到 Cloudflare Dashboard 的 Observability → Logs，在 Workers 和 Containers
+資料集中搜尋同一個 ID。Workers 可篩選 `request_id`，容器日誌可直接從日誌訊息搜尋 ID。
+
+| `event` | 可查看的時間與資訊 |
+| --- | --- |
+| `worker_request` | Worker 等到回應標頭的時間、HTTP 狀態、Ray ID 與入口機房 |
+| `container_forward` | 容器就緒等待 `readiness_ms`、轉送後等待回應標頭 `forward_ms`、健康檢查次數 |
+| `fastapi_request` | FastAPI 從收到請求到送出回應標頭的時間與容器位置 |
+| `fastapi_stage` | 會員啟動初始化、登入驗證與授權、總覽資料讀取的時間 |
+| `d1_container_request`、`d1_binding` | 用 `d1_call_id` 配對容器的 HTTP 往返與 Worker 的 D1 呼叫，並查看所屬處理階段、SQL 執行時間和機房 |
+
+上述時間單位為毫秒。各階段時間互相包含，應比較差值。瀏覽器到 Cloudflare 的 DNS、TCP 與 TLS
+時間用瀏覽器 Network 或 `curl` 查看。新增的計時日誌省略查詢字串、登入憑證、SQL 及其參數。
+
+### 排查重新整理大綱的 502
+
+當 `POST /api/report-generator/threads/{thread_id}/messages` 回傳「報告大綱整理失敗，請重試」時，
+從 Network 複製該次回應的 `X-Request-Timing-ID`。在 Containers 日誌以這個值搜尋
+`request_id`，保留所有日誌等級。若只有發生時間，先搜尋 `report_thread_message_failed`，
+再用該筆的 `request_id` 找同一次請求。重送訊息會產生新的 ID。
+
+| 要確認的問題 | 檢查方式 |
+| --- | --- |
+| 哪一步失敗 | 查看 `report_thread_message_failed` 的 `stage`、`error_type` 和 `stack_trace`。堆疊由外到內排列，最後一項是拋出例外的位置。 |
+| 模型是否重試成功 | 依 `operation` 和 `attempt` 比對 `report_llm.error` 與 `report_llm.success`。若有上游 HTTP 狀態或已知錯誤碼，查看 `upstream_status` 和 `error_code`。 |
+| D1 哪次操作失敗 | 從 `d1_container_request` 取得 `d1_call_id`，到 Workers 找對應的 `d1_binding`。例如 `missing_column` 表示缺少欄位，`size_limit` 表示資料或查詢超過大小限制。 |
+| 訊息是否已寫入 | 若 `fastapi_stage` 的 `save_thread` 已完成而 `reload_thread` 失敗，代表交易已提交。先重新載入對話確認訊息，避免重送。 |
+
+容器每行輸出一筆 JSON。錯誤摘要只保留已知安全訊息，其餘以 `Exception details redacted` 取代。
+堆疊只包含檔名、行號和函式名稱。這些日誌不包含提示詞、模型回覆、SQL 參數或登入憑證。
+本機直接呼叫此端點時，若未帶追蹤 ID，後端會產生一組並放在回應標頭中。
+
+### 本機啟動 Worker、容器與 D1
+
+保持 Docker 運行，在 Wrangler 設定檔同層建立 `.dev.vars`，填入 D1 Worker
+需要的五個 secret 名稱與本機開發用值，然後執行
+
+```bash
+npx wrangler d1 migrations apply DB --config wrangler.d1.jsonc --local
+npx wrangler dev --config wrangler.d1.jsonc
+```
+
+預設可從 `http://localhost:8787/health` 確認啟動。本機 D1 使用獨立資料。
+修改容器檔案後，在 Wrangler 終端機按 `r` 重新建置映像與啟動容器。
+參考 [Cloudflare 容器本機開發文件](https://developers.cloudflare.com/containers/guides/local-dev/)。
 
 ## Semantic Workflow Routing
 
@@ -105,7 +360,7 @@ source selection, retrieval, and answer generation. The old Neo4j compose file
 and sync scripts are retained only as inactive reference material; they are not
 part of application startup or routing.
 
-The shared connection layer uses SQLAlchemy 2.x for both connection modes
+The shared connection layer uses SQLAlchemy 2.x for SQLite and PostgreSQL
 (`sqlite+pysqlite` and `postgresql+psycopg`). Runtime parameters, result rows,
 transactions, schema inspection, inserts, and upserts are normalized through
 that layer. Business services do not branch on SQLite versus PostgreSQL;
@@ -113,7 +368,8 @@ dialect-specific timestamp compilation, locking, table clearing, and metadata
 inspection are centralized in the shared database layer. Migration files remain
 separated under `src/sql/migrations/sqlite`
 and `src/sql/migrations/postgresql` because DDL differs by dialect; XBRL
-migrations V1.0 and V2.0 plus membership migrations V1.1 through V1.12 are
+migrations V1.0 and V2.0 plus membership migrations V1.1 through V1.16
+(through V1.18 on PostgreSQL) are
 selected automatically from `DATABASE_MODE` and applied when the backend
 starts. Startup initialization also inserts missing default membership seed
 records without replacing existing records.
@@ -274,6 +530,7 @@ Current modules:
 - `src/features/chatbot`: Chatbot APIs, expert-knowledge APIs, warehouse-data APIs, LangGraph agent flow, LLM provider, XBRL mapping resources, and chatbot-specific helper services.
 - `src/features/membership`: Membership, authentication, RBAC, menu permissions, organization, audit, notification, and admin APIs.
 - `src/features/report_generator`: Credit report generation APIs, report history/dashboard logic, LLM conclusion service, and DOCX chapter generation services.
+- `src/features/workspace` provides `GET /api/workspace` for signed-in users. It returns their role names, features available under the deployment settings and their permissions, and a paginated list of recent report and chat work.
 
 Common module folders:
 

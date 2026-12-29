@@ -15,7 +15,11 @@ from src.features.membership.core.permission_registry import (
     all_permission_codes,
 )
 from src.features.membership.core.time import utc_now_iso
-from src.features.membership.seeds.default_seed_data import DEFAULT_USER_ROLE_ID, default_seed_data
+from src.features.membership.seeds.default_seed_data import (
+    DEFAULT_USER_ROLE_ID,
+    REGISTERED_USER_ROLE_ID,
+    default_seed_data,
+)
 from src.shared.database.config import get_database_settings
 from src.shared.database.connection import (
     get_table_columns,
@@ -25,7 +29,6 @@ from src.shared.database.connection import (
 from src.shared.database.db_path import PROJECT_ROOT
 
 
-MIGRATION_VERSION = "V1.14"
 MEMBERSHIP_MIGRATION_NAMES = [
     "V1.1__initialize_membership_authorization_schema.sql",
     "V1.2__add_audit_log_retention.sql",
@@ -41,6 +44,13 @@ MEMBERSHIP_MIGRATION_NAMES = [
     "V1.12__add_chat_document_upload.sql",
     "V1.13__add_report_conversation_threads.sql",
     "V1.14__split_report_conversation_state.sql",
+    "V1.15__report_plans.sql",
+    "V1.16__registration_email.sql",
+]
+# Some PostgreSQL installations recorded unrelated migrations as V1.15 and V1.16.
+POSTGRESQL_MEMBERSHIP_REPAIRS = [
+    "V1.17__repair_report_plans.sql",
+    "V1.18__repair_registration_email.sql",
 ]
 XBRL_MIGRATION_NAMES = [
     "V1.0__initialize_financial_statement_xbrl_schema.sql",
@@ -79,6 +89,8 @@ def membership_migration_files(database_mode: str | None = None) -> list[Path]:
     mode = database_mode or get_database_settings().mode
     migration_directory = PROJECT_ROOT / "src/sql/migrations" / mode
     files = [migration_directory / name for name in MEMBERSHIP_MIGRATION_NAMES]
+    if mode == "postgresql":
+        files.extend(migration_directory / name for name in POSTGRESQL_MEMBERSHIP_REPAIRS)
     missing_files = [str(path) for path in files if not path.is_file()]
     if missing_files:
         raise RuntimeError(
@@ -472,6 +484,7 @@ def _rebuild_role_permission_code_table(connection: Any) -> None:
 
 def _upsert_role_permission_code(
     connection: Any, role_id: str, permission_code: str, columns: set[str],
+    *, preserve_existing: bool = False,
 ) -> Any:
     now = utc_now_iso()
     payload: dict[str, Any] = {
@@ -487,6 +500,9 @@ def _upsert_role_permission_code(
         payload["created_at"] = now
     if "updated_at" in columns:
         payload["updated_at"] = now
+    if preserve_existing:
+        # A soft-deleted grant represents an administrator's explicit revocation.
+        return connection.insert_do_nothing("membership_role_permission", payload)
     return connection.upsert(
         "membership_role_permission",
         payload,
@@ -509,6 +525,10 @@ def seed_membership_data() -> dict[str, int]:
             results[table_name] = [connection.insert_do_nothing(table_name, row) for row in rows]
 
         permissions = results.setdefault("membership_role_permission", [])
+        permissions.append(_upsert_role_permission_code(
+            connection, REGISTERED_USER_ROLE_ID, "report-generator.create", columns,
+            preserve_existing=True,
+        ))
         for permission_code in all_permission_codes():
             permissions.append(_upsert_role_permission_code(connection, "role-super-admin", permission_code, columns))
             if permission_code.startswith(("credit-ai.", "report-generator.")):
@@ -557,9 +577,12 @@ def ensure_feature_schemas() -> None:
 def ensure_membership_infrastructure() -> dict[str, Any]:
     if get_database_settings().mode == "d1":
         with get_membership_connection() as connection:
-            if not table_exists(connection, "app_write_revision") or connection.execute(
-                "SELECT version FROM app_write_revision WHERE id = 1"
-            ).fetchone() is None:
+            if (
+                not table_exists(connection, "report_daily_usage")
+                or "email_verification_required" not in get_table_columns(connection, "membership_user")
+                or not table_exists(connection, "app_write_revision")
+                or connection.execute("SELECT version FROM app_write_revision WHERE id = 1").fetchone() is None
+            ):
                 raise RuntimeError("Apply the D1 migrations before starting the report backend.")
         return {"seedCounts": seed_membership_data()}
     apply_membership_migration()
@@ -567,7 +590,7 @@ def ensure_membership_infrastructure() -> dict[str, Any]:
     seed_counts = seed_membership_data()
     migration_files = membership_migration_files()
     return {
-        "migrationVersion": MIGRATION_VERSION,
+        "migrationVersion": migration_files[-1].name.split("__", 1)[0],
         "migrationFile": str(migration_files[-1]),
         "migrationFiles": [str(path) for path in migration_files],
         "seedCounts": seed_counts,

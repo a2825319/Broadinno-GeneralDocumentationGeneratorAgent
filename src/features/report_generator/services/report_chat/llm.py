@@ -1,7 +1,7 @@
 """結構化 LLM 呼叫與請求、回應紀錄。"""
 
 import json
-import logging
+from time import perf_counter
 from typing import TypeVar
 
 from pydantic import BaseModel
@@ -9,9 +9,9 @@ from pydantic import BaseModel
 from src.features.report_generator.services.domain_report_service import (
     ReportLLMTrace, _raw_llm_response,
 )
+from src.shared.request_timing import elapsed_ms, error_fields, log_request_timing
 
 StructuredT = TypeVar("StructuredT", bound=BaseModel)
-logger = logging.getLogger("uvicorn.error")
 
 
 def _json_text(value) -> str:
@@ -37,19 +37,21 @@ def _invoke_report_structured(
         prompt + "\n\n前次輸出未通過結構驗證，請依下列 JSON Schema 重新輸出：\n"
         + _json_text(schema_json)
     )
-    last_error: Exception | None = None
-    for attempt, current_prompt in enumerate((prompt, retry_prompt), start=1):
+    prompts = (prompt, retry_prompt)
+    for attempt, current_prompt in enumerate(prompts, start=1):
+        attempt_fields = {
+            "operation": operation, "attempt": attempt,
+            "model": getattr(model, "model_name", None),
+        }
         request_json = _json_text({
             "captureLevel": "LangChain stream input; provider HTTP body may add parameters",
-            "operation": operation,
-            "attempt": attempt,
-            "model": getattr(model, "model_name", None),
+            **attempt_fields,
             "method": "bind(response_format=schema).stream",
             "stream": True,
             "messages": [{"role": "user", "content": current_prompt}],
             "response_schema": schema_json,
         })
-        recorded = False
+        started_at = perf_counter()
         raw = None
         parsed = None
         try:
@@ -76,22 +78,25 @@ def _invoke_report_structured(
                 requestJson=request_json,
                 responseJson=response_json,
             ))
-            recorded = True
-            return validated
         except Exception as error:
-            last_error = error
-            logger.warning(
-                "report_llm.error operation=%s attempt=%d error=%s",
-                operation, attempt, error,
-                exc_info=True,
+            retry = attempt < len(prompts)
+            log_request_timing(
+                "report_llm.error", level="WARNING" if retry else "ERROR",
+                duration_ms=elapsed_ms(started_at), will_retry=retry,
+                **attempt_fields, **error_fields(error),
             )
-            if not recorded:
-                traces.append(ReportLLMTrace(
-                    stage=f"{operation}（第 {attempt} 次）",
-                    requestJson=request_json,
-                    responseJson=_json_text({
-                        "error": str(error),
-                        "raw": _raw_llm_response(raw) if raw is not None else None,
-                    }),
-                ))
-    raise last_error or RuntimeError(f"{operation} 未取得有效回應")
+            traces.append(ReportLLMTrace(
+                stage=f"{operation}（第 {attempt} 次）",
+                requestJson=request_json,
+                responseJson=_json_text({
+                    "error": str(error),
+                    "raw": _raw_llm_response(raw) if raw is not None else None,
+                }),
+            ))
+            if not retry:
+                vars(error)["_report_llm"] = attempt_fields
+                raise
+        else:
+            log_request_timing("report_llm.success", duration_ms=elapsed_ms(started_at), **attempt_fields)
+            return validated
+    raise RuntimeError(f"{operation} 未取得有效回應")

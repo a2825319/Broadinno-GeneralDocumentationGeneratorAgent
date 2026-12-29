@@ -1,13 +1,13 @@
 """在規劃大綱前，讓開放需求選擇可採用的具體案例。"""
 
 import json
-import logging
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from src.features.report_generator.services.domain_report_service import ReportLLMTrace
+from src.shared.request_timing import error_fields, log_request_timing
 
 from .catalog import load_document_type_templates
 from .llm import _invoke_report_structured
@@ -19,7 +19,6 @@ from .schemas import (
 )
 
 
-logger = logging.getLogger(__name__)
 MAX_CASES_PER_DOCUMENT = 5
 
 
@@ -324,7 +323,7 @@ def _list_metadata(state: OpenSampleState) -> OpenSampleState:
         response = list_document_samples.invoke(request)
         metadata = [DocumentSampleMetadata.model_validate(item) for item in json.loads(response)]
     except Exception as error:
-        logger.exception("open sample agent: list_document_samples failed")
+        log_request_timing("report_tool.error", operation="list_document_samples", level="WARNING", **error_fields(error))
         status, metadata = "error", []
         response = json.dumps({"error": str(error)}, ensure_ascii=False)
     usage = ReportToolUsage(
@@ -375,7 +374,7 @@ def _choose_candidate(state: OpenSampleState) -> OpenSampleState:
     )
     sample_ids = [item for item in dict.fromkeys(proposed) if item in known_ids][:limit]
     if set(proposed) - known_ids:
-        logger.warning("open sample agent selected unknown sample_ids=%s", sorted(set(proposed) - known_ids))
+        log_request_timing("open_sample.unknown_samples", level="WARNING")
     return {
         "sample_id": sample_ids[0] if sample_ids else "",
         "sample_ids": sample_ids, "traces": traces,
@@ -400,7 +399,7 @@ def _read_candidate(state: OpenSampleState) -> OpenSampleState:
             sample = DocumentTypeSample.model_validate_json(response)
             samples.append((sample_id, sample))
         except Exception as error:
-            logger.exception("open sample agent: read_document_sample failed sample_id=%s", sample_id)
+            log_request_timing("report_tool.error", operation="read_document_sample", level="WARNING", **error_fields(error))
             status = "error"
             response = json.dumps({"error": str(error)}, ensure_ascii=False)
         usages.append(ReportToolUsage(

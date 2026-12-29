@@ -18,6 +18,8 @@ class MembershipUserRepository(UserRepository):
         status_filter: str,
         organization_id: str,
         locked: bool | None,
+        pending_upgrade: bool = False,
+        verification: str = "",
     ) -> dict[str, Any]:
         normalized_page = max(1, page)
         normalized_page_size = max(1, min(page_size, 200))
@@ -28,12 +30,22 @@ class MembershipUserRepository(UserRepository):
             organization_id=organization_id,
             locked=locked,
         )
+        if verification in ("pending", "failed"):
+            where_sql += " AND u.email_verification_required = 1 AND u.email_verified_at IS NULL"
+            if verification == "failed":
+                where_sql += " AND v.delivery_status = 'FAILED'"
+        elif verification == "verified":
+            where_sql += " AND u.email_verified_at IS NOT NULL"
+        if pending_upgrade:
+            where_sql += " AND u.report_upgrade_requested_at IS NOT NULL"
         connection = get_membership_connection()
         try:
             total = connection.execute(
                 f"""
                 SELECT COUNT(*) AS total
                 FROM membership_user u
+                LEFT JOIN membership_email_verification_token v
+                    ON v.id = 'signup-' || u.id AND v.recipient_email = u.email AND v.deleted_at IS NULL
                 LEFT JOIN membership_user_credential c
                     ON c.user_id = u.id AND c.deleted_at IS NULL
                 LEFT JOIN membership_organization_unit o
@@ -49,6 +61,7 @@ class MembershipUserRepository(UserRepository):
                 f"""
                 SELECT
                     u.*,
+                    v.delivery_status, v.sent_at AS verification_sent_at, v.expires_at AS verification_expires_at,
                     o.name AS organization_name,
                     u.organization_id AS department_id,
                     o.name AS department_name,
@@ -58,6 +71,8 @@ class MembershipUserRepository(UserRepository):
                     c.must_change_password,
                     c.mfa_enabled
                 FROM membership_user u
+                LEFT JOIN membership_email_verification_token v
+                    ON v.id = 'signup-' || u.id AND v.recipient_email = u.email AND v.deleted_at IS NULL
                 LEFT JOIN membership_user_credential c
                     ON c.user_id = u.id AND c.deleted_at IS NULL
                 LEFT JOIN membership_organization_unit o
@@ -90,6 +105,7 @@ class MembershipUserRepository(UserRepository):
                 """
                 SELECT
                     u.*,
+                    v.delivery_status, v.sent_at AS verification_sent_at, v.expires_at AS verification_expires_at,
                     o.name AS organization_name,
                     u.organization_id AS department_id,
                     o.name AS department_name,
@@ -99,6 +115,8 @@ class MembershipUserRepository(UserRepository):
                     c.must_change_password,
                     c.mfa_enabled
                 FROM membership_user u
+                LEFT JOIN membership_email_verification_token v
+                    ON v.id = 'signup-' || u.id AND v.recipient_email = u.email AND v.deleted_at IS NULL
                 LEFT JOIN membership_user_credential c
                     ON c.user_id = u.id AND c.deleted_at IS NULL
                 LEFT JOIN membership_organization_unit o
@@ -189,6 +207,31 @@ class MembershipUserRepository(UserRepository):
         payload = {**values, "updated_at": utc_now_iso()}
         assignments = ", ".join(f"{column} = ?" for column in payload.keys())
         with membership_transaction() as connection:
+            if "email" in values:
+                now = payload["updated_at"]
+                # Invalidate the old address even if it is changed back later.
+                connection.execute(
+                    """
+                    UPDATE membership_email_verification_token SET deleted_at = ?, updated_at = ?
+                    WHERE user_id = ? AND recipient_email <> ? AND deleted_at IS NULL
+                    """,
+                    [now, now, user_id, values["email"]],
+                )
+                for table in ("membership_session", "membership_refresh_token"):
+                    connection.execute(
+                        f"""
+                        UPDATE {table} SET revoked_at = ?, updated_at = ?
+                        WHERE user_id = ? AND revoked_at IS NULL AND EXISTS (
+                            SELECT 1 FROM membership_user WHERE id = ? AND email <> ?
+                            AND email_verification_required = 1
+                        )
+                        """,
+                        [now, now, user_id, user_id, values["email"]],
+                    )
+                connection.execute(
+                    "UPDATE membership_user SET email_verified_at = NULL WHERE id = ? AND email <> ?",
+                    [user_id, values["email"]],
+                )
             cursor = connection.execute(
                 f"""
                 UPDATE membership_user
@@ -294,7 +337,8 @@ class MembershipUserRepository(UserRepository):
         email: str,
         exclude_user_id: str | None = None,
     ) -> dict[str, bool]:
-        params: list[Any] = [username, email]
+        # Both identifiers are accepted by login, including legacy email-shaped usernames.
+        params: list[Any] = [username, email, username, email]
         exclude_sql = ""
         if exclude_user_id:
             exclude_sql = "AND id != ?"
@@ -303,10 +347,10 @@ class MembershipUserRepository(UserRepository):
         try:
             rows = connection.execute(
                 f"""
-                SELECT username, email
+                SELECT LOWER(username) AS username, LOWER(email) AS email
                 FROM membership_user
                 WHERE deleted_at IS NULL
-                  AND (username = ? OR email = ?)
+                  AND (LOWER(username) IN (?, ?) OR LOWER(email) IN (?, ?))
                   {exclude_sql}
                 """,
                 params,
@@ -315,8 +359,8 @@ class MembershipUserRepository(UserRepository):
             connection.close()
 
         return {
-            "username": any(row["username"] == username for row in rows),
-            "email": any(row["email"] == email for row in rows),
+            "username": any(username in (row["username"], row["email"]) for row in rows),
+            "email": any(email in (row["username"], row["email"]) for row in rows),
         }
 
     def organization_exists(self, organization_id: str | None) -> bool:
@@ -496,7 +540,14 @@ class MembershipUserRepository(UserRepository):
             "id": row["id"],
             "username": row["username"],
             "email": row["email"],
+            "emailVerificationRequired": bool(row["email_verification_required"]),
+            "emailVerifiedAt": row["email_verified_at"],
+            "verificationDelivery": row["delivery_status"],
+            "verificationSentAt": row["verification_sent_at"],
+            "verificationExpiresAt": row["verification_expires_at"],
             "displayName": row["display_name"],
+            "reportPlan": row["report_plan"],
+            "reportUpgradeRequestedAt": row["report_upgrade_requested_at"],
             "employeeNo": row["employee_no"],
             "organizationId": row["organization_id"],
             "organizationName": row["organization_name"],

@@ -113,6 +113,7 @@ class UserRolesResponse(BaseModel):
 class RolePermissionsResponse(BaseModel):
     roleId: str
     permissionIds: list[str]
+    allowedPermissionIds: list[str] | None = None
 
 
 class CurrentPermissionsResponse(BaseModel):

@@ -8,7 +8,14 @@ from src.features.membership.core.permission_registry import (
     permission_rows,
 )
 from src.features.membership.repositories.rbac_repository import RbacRepository
+from src.features.membership.seeds.default_seed_data import REGISTERED_USER_ROLE_ID
 from src.shared.database.connection import DatabaseIntegrityError
+
+
+def allowed_role_permissions(role_id: str) -> list[str] | None:
+    if role_id == REGISTERED_USER_ROLE_ID:
+        return ["report-generator.create", "credit-ai.chat"]
+    return None
 
 
 class RbacService:
@@ -105,6 +112,7 @@ class RbacService:
         return {
             "roleId": role_id,
             "permissionIds": self.repository.get_role_permission_codes(role_id),
+            "allowedPermissionIds": allowed_role_permissions(role_id),
         }
 
     def set_role_permissions(self, role_id: str, permission_ids: list[str]) -> dict[str, Any]:
@@ -112,9 +120,13 @@ class RbacService:
         unique_permission_ids = list(dict.fromkeys(permission_ids))
         if not all(permission_exists(permission_id) for permission_id in unique_permission_ids):
             raise ValidationFailureError("One or more permissions do not exist.")
+        allowed = allowed_role_permissions(role_id)
+        if allowed is not None and not set(unique_permission_ids).issubset(allowed):
+            raise ValidationFailureError("自助註冊會員只能授予建立報告或授信 AI 助理權限。")
         return {
             "roleId": role_id,
             "permissionIds": self.repository.set_role_permissions(role_id, unique_permission_ids),
+            "allowedPermissionIds": allowed,
         }
 
     def get_user_roles(self, user_id: str) -> dict[str, Any]:

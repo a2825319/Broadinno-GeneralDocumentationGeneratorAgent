@@ -4,7 +4,9 @@
 狀態更新。dispatch 目前只標記 outbox 狀態，實際寄信 worker 尚未串接。
 """
 
-from fastapi import Depends, Query
+from typing import Literal
+
+from fastapi import Depends, Query, Response
 
 from src.features.membership.api.base import create_membership_router
 from src.features.membership.core.auth_middleware import require_permission
@@ -12,6 +14,7 @@ from src.features.membership.core.responses import ok
 from src.features.membership.schemas.common import StandardResponse
 from src.features.membership.schemas.notification import (
     AdminDashboardResponse,
+    AdminReportUsageResponse,
     AuditRetentionResponse,
     AuditRetentionUpdateCommand,
     AuditLogListResponse,
@@ -22,6 +25,8 @@ from src.features.membership.schemas.notification import (
 )
 from src.features.membership.services.bootstrap_service import reset_membership_seed_data
 from src.features.membership.services.notification_service import NotificationAdminService
+from src.features.membership.services.report_usage_service import daily_report_usage
+from src.shared.request_timing import measure_request_stage
 
 
 membership_admin_router = create_membership_router(
@@ -39,7 +44,21 @@ def notification_admin_service() -> NotificationAdminService:
     response_model=StandardResponse[AdminDashboardResponse],
 )
 async def get_admin_dashboard(_: dict = Depends(require_permission("membership.read"))):
-    return ok(notification_admin_service().admin_dashboard())
+    with measure_request_stage("membership_dashboard"):
+        return ok(notification_admin_service().admin_dashboard())
+
+
+@membership_admin_router.get("/report-usage", response_model=StandardResponse[AdminReportUsageResponse])
+def get_admin_report_usage(
+    response: Response,
+    page: int = Query(default=1, ge=1),
+    pageSize: int = Query(default=20, ge=1, le=100),
+    keyword: str = Query(default="", max_length=150),
+    plan: Literal["", "FREE", "PAID"] = Query(default=""),
+    _: dict = Depends(require_permission("membership.read")),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return ok(daily_report_usage(page=page, page_size=pageSize, keyword=keyword, plan=plan))
 
 
 @membership_admin_router.post(

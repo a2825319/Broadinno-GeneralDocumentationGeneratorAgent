@@ -1,4 +1,5 @@
 fastapi
+httpx>=0.27,<1
 uvicorn
 langchain-core
 langchain-openai

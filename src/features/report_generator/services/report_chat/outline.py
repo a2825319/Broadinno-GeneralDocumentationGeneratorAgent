@@ -1,12 +1,12 @@
 """對話階段：分類需求並產生可確認的大綱。"""
 
-import logging
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 # 建立報告對話使用的基礎模型物件
 from src.features.chatbot.core.providers.chat_openAI_provider import chat_model
+from src.shared.request_timing import measure_request_stage
 from src.features.report_generator.services.domain_report_service import ReportLLMTrace
 from .catalog import load_document_type_templates
 from .document_type_graph import classify_document_type
@@ -19,9 +19,6 @@ from .schemas import (
     ReportOutlineRequest, ReportOutlineResponse, ReportQuestionPlan,
     ReportSampleSelection, ReportToolUsage, required_source_satisfied,
 )
-
-
-logger = logging.getLogger("uvicorn.error")
 
 
 def create_report_outline(request: ReportOutlineRequest) -> ReportOutlineResponse:
@@ -62,6 +59,7 @@ class OutlineGraphState(TypedDict, total=False):
     response: ReportOutlineResponse
 
 
+@measure_request_stage("load_context")
 def _outline_load_context(state: OutlineGraphState) -> OutlineGraphState:
     request = state["request"]
     if request.messages[-1].role != "user":
@@ -74,6 +72,7 @@ def _outline_load_context(state: OutlineGraphState) -> OutlineGraphState:
     }
 
 
+@measure_request_stage("classify_question")
 def _outline_classify(state: OutlineGraphState) -> OutlineGraphState:
     classified = classify_document_type(
         state["request"], state["document_templates"],
@@ -86,6 +85,7 @@ def _outline_classify(state: OutlineGraphState) -> OutlineGraphState:
     }
 
 
+@measure_request_stage("assess_readiness")
 def _outline_assess(state: OutlineGraphState) -> OutlineGraphState:
     request = state["request"]
     known_templates = state["document_templates"]
@@ -116,13 +116,10 @@ def _intent_route(state: OutlineGraphState) -> Literal["answer", "assess"]:
     intent = state["plan"].intent
     if intent in ("ask_question", "out_of_scope"):
         return "answer"
-    logger.info(
-        "report_question.decide_lookup.not_entered reason=intent_route intent=%s question=%s",
-        intent, state["request"].messages[-1].content,
-    )
     return "assess"
 
 
+@measure_request_stage("answer_question")
 def _outline_answer_question(state: OutlineGraphState) -> OutlineGraphState:
     request = state["request"]
     plan = state["plan"]
@@ -162,6 +159,7 @@ def _outline_resolve_source(state: OutlineGraphState) -> OutlineGraphState:
     return {"source_mode": _general_source_mode(state)}
 
 
+@measure_request_stage("route_open_sample")
 def _outline_route_sample(state: OutlineGraphState) -> OutlineGraphState:
     selection, traces, usages = choose_open_sample(
         request=state["request"], purposes=state["purposes"],
@@ -212,6 +210,7 @@ def _sample_source_route(state: OutlineGraphState) -> Literal["clarify", "classi
     return "clarify" if state.get("pending_clarification") else "classified"
 
 
+@measure_request_stage("plan_document")
 def _outline_classified(state: OutlineGraphState) -> OutlineGraphState:
     purposes = state["purposes"]
     if not purposes:

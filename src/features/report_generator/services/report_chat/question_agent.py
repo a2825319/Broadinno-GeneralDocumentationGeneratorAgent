@@ -1,7 +1,6 @@
 """回答文件問題時，由 LLM 決定是否使用案例查詢工具。"""
 
 import json
-import logging
 from typing import Any, Literal, TypedDict
 
 from langchain_core.tools import tool
@@ -9,14 +8,12 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, model_validator
 
 from src.features.report_generator.services.domain_report_service import ReportLLMTrace
+from src.shared.request_timing import error_fields, log_request_timing
 
 from .catalog import load_document_type_templates
 from .llm import _invoke_report_structured
 from .samples import load_document_type_sample, load_document_type_sample_metadata
 from .schemas import DocumentTypeTemplate, ReportOutlineRequest, ReportQuestionPlan, ReportToolUsage
-
-
-logger = logging.getLogger("uvicorn.error")
 
 
 @tool
@@ -117,11 +114,7 @@ def _decide_lookup(state: QuestionAgentState) -> QuestionAgentState:
             "intent_out_of_scope" if state["plan"].intent != "ask_question"
             else "source_mode_user_data"
         )
-        logger.info(
-            "report_question.decide_lookup.skipped reason=%s intent=%s source_mode=%s question=%s",
-            reason, state["plan"].intent, state.get("source_mode"),
-            state["request"].messages[-1].content,
-        )
+        log_request_timing("report_question.lookup_skipped", reason=reason)
         return {"answer": _answer_without_samples(state, traces), "traces": traces}
 
     prompt = (
@@ -135,25 +128,10 @@ def _decide_lookup(state: QuestionAgentState) -> QuestionAgentState:
         "不要改動目前大綱或捏造案例事實。\n"
         + context
     )
-    logger.info(
-        "report_question.decide_lookup.request\n%s",
-        json.dumps({
-            "captureLevel": "LangChain structured stream input; provider HTTP body may add parameters",
-            "model": getattr(state["model"], "model_name", None),
-            "intent": state["plan"].intent,
-            "sourceMode": state.get("source_mode"),
-            "prompt": prompt,
-            "responseSchema": LookupDecision.model_json_schema(),
-        }, ensure_ascii=False, indent=2),
-    )
     decision = _invoke_report_structured(
         model=state["model"], schema=LookupDecision,
         operation="report_question.decide_sample_lookup", traces=traces,
         prompt=prompt,
-    )
-    logger.info(
-        "report_question.decide_lookup.response\n%s",
-        traces[-1].responseJson if traces else decision.model_dump_json(indent=2),
     )
     valid_ids = set(state["templates"])
     if decision.listSamples:
@@ -161,18 +139,13 @@ def _decide_lookup(state: QuestionAgentState) -> QuestionAgentState:
             item for item in dict.fromkeys(decision.documentTypeIds) if item in valid_ids
         ]
         if not selected_ids:
-            logger.warning("report question agent returned invalid document type IDs: %s", decision.documentTypeIds)
-            logger.info("report_question.decide_lookup.route action=direct reason=invalid_document_type_ids")
+            log_request_timing("report_question.invalid_document_types", level="WARNING")
             return {
                 "answer": _answer_without_samples(state, traces, reason="文件類型無效，未讀取案例"),
                 "traces": traces,
             }
         decision = decision.model_copy(update={"documentTypeIds": selected_ids})
-    logger.info(
-        "report_question.decide_lookup.route action=%s document_type_ids=%s",
-        "list_document_samples" if decision.listSamples else "direct",
-        decision.documentTypeIds if decision.listSamples else [],
-    )
+    log_request_timing("report_question.lookup_decision", list_samples=decision.listSamples)
     return {"decision": decision, "answer": decision.answer, "traces": traces}
 
 
@@ -188,11 +161,11 @@ def _list_metadata(state: QuestionAgentState) -> QuestionAgentState:
         tool_response = list_document_samples.invoke(tool_request)
         records = json.loads(tool_response)
     except Exception as error:
-        logger.exception("report_question.list_document_samples failed")
+        log_request_timing("report_tool.error", operation="list_document_samples", level="WARNING", **error_fields(error))
         records = []
         status = "error"
         tool_response = json.dumps({"error": str(error)}, ensure_ascii=False)
-    logger.info("report_question.list_document_samples document_type_ids=%s count=%d", document_ids, len(records))
+    log_request_timing("report_question.list_document_samples", count=len(records))
     usage = ReportToolUsage(
         toolName="list_document_samples", documentTypeIds=document_ids,
         resultCount=len(records), status=status,
@@ -249,7 +222,7 @@ def _select_samples(state: QuestionAgentState) -> QuestionAgentState:
         item for item in dict.fromkeys(selection.sampleIds) if item in known_ids
     ]
     if selection.sampleIds and not valid_sample_ids:
-        logger.warning("report question agent selected unknown samples: %s", selection.sampleIds)
+        log_request_timing("report_question.unknown_samples", level="WARNING")
         answer = _answer_without_samples(state, traces, reason="案例選取結果無效，未讀取案例")
         return {"selection": SampleSelection(), "answer": answer, "traces": traces}
     selection = selection.model_copy(update={"sampleIds": valid_sample_ids})
@@ -273,14 +246,14 @@ def _read_samples(state: QuestionAgentState) -> QuestionAgentState:
             tool_response = read_document_sample.invoke(tool_request)
             samples.append(json.loads(tool_response))
         except Exception as error:
-            logger.exception("report_question.read_document_sample failed sample_id=%s", sample_id)
+            log_request_timing("report_tool.error", operation="read_document_sample", level="WARNING", **error_fields(error))
             status = "error"
             tool_response = json.dumps({"error": str(error)}, ensure_ascii=False)
         usages.append(ReportToolUsage(
             toolName="read_document_sample", sampleId=sample_id, status=status,
             requestJson=json.dumps(tool_request, ensure_ascii=False), responseJson=tool_response,
         ))
-    logger.info("report_question.read_document_sample sample_ids=%s", state["selection"].sampleIds)
+    log_request_timing("report_question.read_document_sample", count=len(samples))
     return {"samples": samples, "tool_usages": usages}
 
 

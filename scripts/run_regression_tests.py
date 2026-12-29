@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -85,10 +86,14 @@ class BackendRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         app = import_app()
+        verification = patch("src.features.membership.services.turnstile.verify_turnstile")
+        verification.start()
+        cls.addClassCleanup(verification.stop)
         cls.client = TestClient(app)
         login_response = cls.client.post(
             "/api/membership/auth/login",
             json={
+                "turnstileToken": "regression-token",
                 "login": "system.admin",
                 "password": "Admin123!",
                 "rememberMe": False,

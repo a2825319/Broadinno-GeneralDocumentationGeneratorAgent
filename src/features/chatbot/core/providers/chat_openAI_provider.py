@@ -38,7 +38,7 @@ def build_chat_model() -> ChatOpenAI:
         )
 
     openai_api_key = os.getenv("OPENAI_API_KEY")
-    openai_model_name = os.getenv("OPENAI_MODEL_NAME", "gpt-5-mini")
+    openai_model_name = os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
     use_responses_api = openai_model_name.startswith("gpt-5")
     return ChatOpenAI(
         model=openai_model_name,

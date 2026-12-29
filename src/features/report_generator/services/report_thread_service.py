@@ -24,6 +24,7 @@ from src.features.report_generator.services.report_chat.graph_state_output impor
 from src.features.report_generator.services.report_chat.schemas import ReportSampleSelection, ReportToolUsage
 from src.shared.database.connection import DatabaseIntegrityError
 from src.shared.database.serialization import database_json_dumps
+from src.shared.request_timing import measure_request_stage
 
 
 class ReportThreadMessageCommand(BaseModel):
@@ -146,7 +147,7 @@ def _thread(
 def list_report_threads(user_id: str) -> list[dict[str, Any]]:
     with get_membership_connection() as connection:
         rows = connection.execute(
-            "SELECT * FROM report_conversation_thread WHERE user_id = ? "
+            "SELECT * FROM report_conversation_thread WHERE user_id = ? AND guest_owner IS NULL "
             "ORDER BY updated_at DESC, id DESC",
             [user_id],
         ).fetchall()
@@ -154,7 +155,7 @@ def list_report_threads(user_id: str) -> list[dict[str, Any]]:
             "SELECT message.thread_id, message.role, message.content "
             "FROM report_conversation_message AS message "
             "JOIN report_conversation_thread AS thread ON thread.id = message.thread_id "
-            "WHERE thread.user_id = ? ORDER BY message.thread_id, message.sort_order",
+            "WHERE thread.user_id = ? AND thread.guest_owner IS NULL ORDER BY message.thread_id, message.sort_order",
             [user_id],
         ).fetchall()
         messages_by_thread: dict[str, list[dict[str, str]]] = defaultdict(list)
@@ -170,7 +171,7 @@ def get_report_thread(
 ) -> dict[str, Any] | None:
     with get_membership_connection() as connection:
         row = connection.execute(
-            "SELECT * FROM report_conversation_thread WHERE id = ? AND user_id = ?",
+            "SELECT * FROM report_conversation_thread WHERE id = ? AND user_id = ? AND guest_owner IS NULL",
             [thread_id, user_id],
         ).fetchone()
         if row is None:
@@ -203,85 +204,89 @@ def add_report_thread_message(
 ) -> dict[str, Any]:
     # A UUID prevents path-like or arbitrary user-provided thread identifiers.
     UUID(thread_id)
-    existing = get_report_thread(thread_id, user_id)
-    if existing is None:
-        with get_membership_connection() as connection:
-            owner = connection.execute(
-                "SELECT user_id FROM report_conversation_thread WHERE id = ?", [thread_id]
-            ).fetchone()
-            if owner is not None:
-                raise PermissionError("報告對話不存在")
+    with measure_request_stage("load_thread"):
+        existing = get_report_thread(thread_id, user_id)
+        if existing is None:
+            with get_membership_connection() as connection:
+                owner = connection.execute(
+                    "SELECT user_id FROM report_conversation_thread WHERE id = ?", [thread_id]
+                ).fetchone()
+                if owner is not None:
+                    raise PermissionError("報告對話不存在")
 
-    previous = ReportThreadState.model_validate(existing or {})
-    previous_general_outline = (
-        previous.generalOutline.model_copy(deep=True) if previous.generalOutline else None
-    )
-    previous_purpose_outline = (
-        previous.purposeOutline.model_copy(deep=True) if previous.purposeOutline else None
-    )
-    content = command.content.strip()
-    if not content:
-        raise ValueError("請輸入報告需求")
-    user_message = ReportChatMessage(role="user", content=content)
-    messages = [*previous.messages[-28:], user_message]
-    result = create_report_outline(
-        ReportOutlineRequest(
-            messages=messages,
-            currentDocumentTypeId=previous.documentTypeId,
-            currentGeneralPlan=previous.generalPlan,
-            currentGeneralOutline=previous.generalOutline,
-            currentPurposePlan=previous.purposePlan,
-            currentPurposeOutline=previous.purposeOutline,
-            pendingClarification=previous.pendingClarification,
-            currentSourceMode=previous.sourceMode,
-            currentSampleSelection=previous.sampleSelection,
+        previous = ReportThreadState.model_validate(existing or {})
+    with measure_request_stage("prepare_outline"):
+        previous_general_outline = (
+            previous.generalOutline.model_copy(deep=True) if previous.generalOutline else None
         )
-    )
-    outline_changed = (
-        previous_general_outline != result.generalOutline
-        or previous_purpose_outline != result.purposeOutline
-    )
-    state = ReportThreadState(
-        messages=[
-            *previous.messages,
-            user_message,
-            ReportChatMessage(role="assistant", content=result.assistantMessage),
-        ],
-        documentTypeId=result.documentTemplate.id if result.documentTemplate else None,
-        generalPlan=result.generalPlan,
-        generalOutline=result.generalOutline,
-        purposePlan=result.purposePlan,
-        purposeOutline=result.purposeOutline,
-        outlineRevision=(
-            ReportOutlineRevision(
-                previousGeneralOutline=previous_general_outline,
-                previousPurposeOutline=previous_purpose_outline,
+        previous_purpose_outline = (
+            previous.purposeOutline.model_copy(deep=True) if previous.purposeOutline else None
+        )
+        content = command.content.strip()
+        if not content:
+            raise ValueError("請輸入報告需求")
+        user_message = ReportChatMessage(role="user", content=content)
+        messages = [*previous.messages[-28:], user_message]
+    with measure_request_stage("create_outline"):
+        result = create_report_outline(
+            ReportOutlineRequest(
+                messages=messages,
+                currentDocumentTypeId=previous.documentTypeId,
+                currentGeneralPlan=previous.generalPlan,
+                currentGeneralOutline=previous.generalOutline,
+                currentPurposePlan=previous.purposePlan,
+                currentPurposeOutline=previous.purposeOutline,
+                pendingClarification=previous.pendingClarification,
+                currentSourceMode=previous.sourceMode,
+                currentSampleSelection=previous.sampleSelection,
             )
-            if outline_changed else previous.outlineRevision
-        ),
-        pendingClarification=result.pendingClarification,
-        sourceMode=result.sourceMode,
-        sampleSelection=result.sampleSelection,
-        llmTraces=result.llmTraces,
-        toolUsages=result.toolUsages,
-        outlineGraphNodes=result.graphNodes,
-        docxGraphNodes=[],
-        docxGraphFailedNode=None,
-        docxGraphError=None,
-    )
-    now = utc_now_iso()
-    title = (existing or {}).get("title") or content[:80]
-    state_values = _thread_state_values(state)
-    with membership_transaction() as connection:
+        )
+    with measure_request_stage("serialize_thread"):
+        outline_changed = (
+            previous_general_outline != result.generalOutline
+            or previous_purpose_outline != result.purposeOutline
+        )
+        state = ReportThreadState(
+            messages=[
+                *previous.messages,
+                user_message,
+                ReportChatMessage(role="assistant", content=result.assistantMessage),
+            ],
+            documentTypeId=result.documentTemplate.id if result.documentTemplate else None,
+            generalPlan=result.generalPlan,
+            generalOutline=result.generalOutline,
+            purposePlan=result.purposePlan,
+            purposeOutline=result.purposeOutline,
+            outlineRevision=(
+                ReportOutlineRevision(
+                    previousGeneralOutline=previous_general_outline,
+                    previousPurposeOutline=previous_purpose_outline,
+                )
+                if outline_changed else previous.outlineRevision
+            ),
+            pendingClarification=result.pendingClarification,
+            sourceMode=result.sourceMode,
+            sampleSelection=result.sampleSelection,
+            llmTraces=result.llmTraces,
+            toolUsages=result.toolUsages,
+            outlineGraphNodes=result.graphNodes,
+            docxGraphNodes=[],
+            docxGraphFailedNode=None,
+            docxGraphError=None,
+        )
+        now = utc_now_iso()
+        title = (existing or {}).get("title") or content[:80]
+        state_values = _thread_state_values(state)
+    with measure_request_stage("save_thread"), membership_transaction() as connection:
         d1 = connection.settings.mode == "d1"
         if d1:
             # D1 batches are committed after the reads. The adapter verifies
             # that no writer changed the read snapshot before committing.
             current = connection.execute(
-                "SELECT user_id, updated_at FROM report_conversation_thread WHERE id = ?",
+                "SELECT user_id, guest_owner, updated_at FROM report_conversation_thread WHERE id = ?",
                 [thread_id],
             ).fetchone()
-            if current and current["user_id"] != user_id:
+            if current and (current["guest_owner"] is not None or current["user_id"] != user_id):
                 raise PermissionError("報告對話不存在")
             if (current["updated_at"] if current else None) != (existing or {}).get("updatedAt"):
                 raise ReportThreadConflict("這段報告對話已在其他視窗更新，請重新整理後再傳送")
@@ -297,7 +302,7 @@ def add_report_thread_message(
             assignments = ", ".join(f"{column} = ?" for column in _THREAD_STATE_COLUMNS)
             cursor = connection.execute(
                 f"UPDATE report_conversation_thread SET title = ?, {assignments}, updated_at = ? "
-                "WHERE id = ? AND user_id = ? AND updated_at = ?",
+                "WHERE id = ? AND user_id = ? AND guest_owner IS NULL AND updated_at = ?",
                 [title, *state_values, now, thread_id, user_id, existing["updatedAt"]],
             )
             if not d1 and cursor.rowcount == 0:
@@ -343,10 +348,11 @@ def add_report_thread_message(
                     for index, trace in enumerate(traces)
                 ],
             )
-    return {
-        **(get_report_thread(thread_id, user_id) or {}),
-        "graphNodes": result.graphNodes,
-    }
+    with measure_request_stage("reload_thread"):
+        return {
+            **(get_report_thread(thread_id, user_id) or {}),
+            "graphNodes": result.graphNodes,
+        }
 
 
 def save_report_docx_graph_trace(
@@ -358,7 +364,7 @@ def save_report_docx_graph_trace(
         cursor = connection.execute(
             "UPDATE report_conversation_thread SET docx_graph_nodes_json = ?, "
             "docx_graph_failed_node = ?, docx_graph_error = ? "
-            "WHERE id = ? AND user_id = ? AND updated_at = ?",
+            "WHERE id = ? AND user_id = ? AND guest_owner IS NULL AND updated_at = ?",
             [database_json_dumps(graph_nodes, ensure_ascii=False), failed_node,
              error_message[:1000] if error_message else None,
              thread_id, user_id, expected_updated_at],
@@ -369,7 +375,7 @@ def save_report_docx_graph_trace(
 def delete_report_thread(thread_id: str, user_id: str) -> bool:
     with membership_transaction() as connection:
         cursor = connection.execute(
-            "DELETE FROM report_conversation_thread WHERE id = ? AND user_id = ?",
+            "DELETE FROM report_conversation_thread WHERE id = ? AND user_id = ? AND guest_owner IS NULL",
             [thread_id, user_id],
         )
     return cursor.rowcount > 0

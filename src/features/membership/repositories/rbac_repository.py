@@ -11,6 +11,7 @@ from src.features.membership.core.permission_registry import (
     permission_rows,
 )
 from src.features.membership.core.time import utc_now_iso
+from src.features.membership.seeds.default_seed_data import REGISTERED_USER_ROLE_ID
 from src.shared.database.connection import (
     DatabaseRow,
     SQLAlchemyConnectionAdapter,
@@ -81,13 +82,14 @@ class RbacRepository:
 
     def update_role(self, role_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
         payload = {
-            "code": self._build_role_code(role_id, values["name"]),
             "name": values["name"],
             "description": values.get("description", ""),
             "role_type": values.get("roleType", "BUSINESS"),
             "status": values.get("status", "ACTIVE"),
             "updated_at": utc_now_iso(),
         }
+        if role_id != REGISTERED_USER_ROLE_ID:
+            payload["code"] = self._build_role_code(role_id, values["name"])
         assignments = ", ".join(f"{column} = ?" for column in payload)
         with membership_transaction() as connection:
             cursor = connection.execute(

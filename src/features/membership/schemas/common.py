@@ -6,6 +6,11 @@ from pydantic import BaseModel, Field
 DataT = TypeVar("DataT")
 
 
+class ReportCounts(BaseModel):
+    messages: int
+    reports: int
+
+
 class ErrorResponse(BaseModel):
     code: str
     message: str

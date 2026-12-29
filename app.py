@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 import json
 import logging
+import re
 from time import perf_counter
 from typing import List
 
@@ -15,9 +16,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from src.shared.database.db_path import build_database_diagnostics
 from src.shared.database.connection import DatabaseWriteConflict
 from src.shared.database.config import get_database_settings
+from src.shared.request_timing import (
+    REQUEST_TIMING_HEADER, RequestTimingMiddleware, measure_request_stage, request_timing_id,
+)
 
 from src.features.membership.api.system_controller import membership_system_router
 from src.features.membership.api.auth_controller import membership_auth_router
@@ -31,6 +37,7 @@ from src.features.workspace.api import create_workspace_router
 from src.features.membership.core.exceptions import (
     ConflictError,
     MembershipError,
+    ValidationFailureError,
     http_error_handler,
     membership_error_handler,
     unhandled_error_handler,
@@ -112,6 +119,33 @@ logger = logging.getLogger(__name__)
 audit_retention_scheduler_task: asyncio.Task | None = None
 
 
+@app.exception_handler(RequestValidationError)
+async def handle_request_validation(request: Request, error: RequestValidationError):
+    if request.url.path in ("/api/membership/auth/login", "/api/membership/auth/register"):
+        if any(issue["loc"][-1:] == ("turnstileToken",) for issue in error.errors()):
+            message = "請完成人機驗證後再送出。"
+            return await membership_error_handler(request, ValidationFailureError(message, {"turnstileToken": message}))
+        if request.url.path.endswith("/login"):
+            return await membership_error_handler(request, ValidationFailureError("請檢查登入帳號與密碼格式。"))
+    if request.url.path == "/api/membership/auth/email-verification/verify":
+        return await membership_error_handler(request, ValidationFailureError("驗證連結格式不正確，請重新開啟信中的連結。"))
+    if request.url.path in ("/api/membership/auth/register", "/api/membership/auth/email-verification/request"):
+        # FastAPI's default response can echo the submitted password.
+        messages = {
+            "email": "請輸入有效的電子信箱。",
+            "displayName": "請輸入顯示名稱，最多 100 個字元。",
+            "password": "密碼須為 8 至 16 碼，包含半形英文字母、數字及符號，不可有空白。",
+        }
+        fields = {}
+        for issue in error.errors():
+            field = issue["loc"][-1] if issue["loc"] else None
+            if field in messages:
+                fields[field] = messages[field]
+        message = next(iter(fields.values()), "註冊資料格式不正確，請檢查各欄位。")
+        return await membership_error_handler(request, ValidationFailureError(message, fields))
+    return await request_validation_exception_handler(request, error)
+
+
 @app.exception_handler(DatabaseWriteConflict)
 async def handle_database_write_conflict(request: Request, error: DatabaseWriteConflict):
     return await membership_error_handler(request, ConflictError(str(error)))
@@ -125,7 +159,12 @@ async def health() -> dict[str, str]:
 @app.on_event("startup")
 async def start_audit_retention_scheduler() -> None:
     global audit_retention_scheduler_task
-    ensure_membership_infrastructure()
+    timing_token = request_timing_id.set(os.getenv("STARTUP_REQUEST_TIMING_ID"))
+    try:
+        with measure_request_stage("membership_startup"):
+            ensure_membership_infrastructure()
+    finally:
+        request_timing_id.reset(timing_token)
     if credit_chatbot_enabled:
         initialize_graph_checkpointer()
     if audit_retention_enabled:
@@ -184,7 +223,12 @@ app = CORSMiddleware(
         "X-Report-Dashboard-Id",
         "X-Report-Dashboard-Path",
         "X-Request-ID",
+        REQUEST_TIMING_HEADER,
     ],
+)
+app = RequestTimingMiddleware(
+    app,
+    thread_path=re.compile(r"/api/report-generator/threads/(?P<thread_id>[0-9a-fA-F-]{32,36})/messages"),
 )
 
 
@@ -235,7 +279,7 @@ async def terminal_chat():
 
 if __name__ == "__main__":
     host = "0.0.0.0" if is_render_deploy else "localhost"
-    default_port = 10000 if is_render_deploy else 3001
+    default_port = 10000 if is_render_deploy else 3009
     port = int(os.environ.get("PORT", default_port))
     uvicorn.run(app, host=host, port=port)
 

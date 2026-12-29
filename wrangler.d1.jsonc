@@ -1,11 +1,22 @@
 // Replace the database name and UUID with the values from Cloudflare's D1 page.
 {
-  "name": "broadinno-report-backend-d1",
+  "name": "broadinno-report-backend-d1-jr",
   "main": "cloudflare/worker.mjs",
   "compatibility_date": "2026-12-16",
   "workers_dev": true,
   "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true
+  },
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": ["noreply@notify.broadinno.com.tw"]
+    }
+  ],
   "vars": {
+    "MEMBERSHIP_PUBLIC_ORIGIN": "https://demo.broadinno.com.tw",
     "CORS_ALLOW_ORIGINS": "https://broadinno-general-documentation-generator.pages.dev,https://demo.broadinno.com.tw",
     "DATABASE_MODE": "d1",
     "OPENAI_MODEL_NAME": "gpt-6-luna"
@@ -14,6 +25,8 @@
     "required": [
       "OPENAI_API_KEY",
       "MEMBERSHIP_JWT_SECRET",
+      "TURNSTILE_SITE_KEY",
+      "TURNSTILE_SECRET_KEY",
       "MEMBERSHIP_BOOTSTRAP_ADMIN_PASSWORD"
     ]
   },

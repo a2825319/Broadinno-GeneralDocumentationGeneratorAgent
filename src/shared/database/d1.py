@@ -6,12 +6,15 @@ import json
 import re
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from time import perf_counter
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from src.shared.database.config import DatabaseSettings
 from src.shared.database.connection import DatabaseIntegrityError, DatabaseRow, DatabaseWriteConflict
+from src.shared.request_timing import REQUEST_TIMING_HEADER, elapsed_ms, log_request_timing, request_timing_id
 
 
 class D1Result:
@@ -64,15 +67,28 @@ class D1Connection:
 
     def _batch(self, statements: list[tuple[str, Sequence[Any]]]) -> list[dict[str, Any]]:
         payload = [{"sql": sql, "params": params} for sql, params in statements]
+        headers = {"Content-Type": "application/json"}
+        timing_id = request_timing_id.get()
+        call_id = None
+        if timing_id:
+            call_id = uuid4().hex
+            headers[REQUEST_TIMING_HEADER] = timing_id
+            headers["X-D1-Call-ID"] = call_id
         request = Request(
             self.settings.d1_url,
             data=json.dumps({"statements": payload}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
         )
+        started_at = perf_counter()
+        status = None
+        completed = False
         try:
             with urlopen(request, timeout=35) as response:
+                status = response.status
                 results = json.load(response)["results"]
+            completed = True
         except HTTPError as error:
+            status = error.code
             with error:
                 try:
                     code = json.load(error).get("code")
@@ -85,6 +101,16 @@ class D1Connection:
             raise RuntimeError(f"D1 query failed (HTTP {error.code}).") from error
         except URLError as error:
             raise RuntimeError("Could not reach the D1 Worker handler.") from error
+        finally:
+            if call_id:
+                log_request_timing(
+                    "d1_container_request",
+                    d1_call_id=call_id,
+                    statement_count=len(statements),
+                    status=status,
+                    duration_ms=elapsed_ms(started_at),
+                    completed=completed,
+                )
         return results
 
     def begin_write_transaction(self) -> None:

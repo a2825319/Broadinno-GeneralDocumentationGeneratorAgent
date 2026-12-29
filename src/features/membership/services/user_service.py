@@ -20,6 +20,8 @@ class UserManagementService:
         status_filter: str,
         organization_id: str,
         locked: bool | None,
+        pending_upgrade: bool = False,
+        verification: str = "",
     ) -> dict[str, Any]:
         return self.repository.list_users(
             page=page,
@@ -28,6 +30,8 @@ class UserManagementService:
             status_filter=status_filter,
             organization_id=organization_id,
             locked=locked,
+            pending_upgrade=pending_upgrade,
+            verification=verification,
         )
 
     def get_user(self, user_id: str) -> dict[str, Any]:
@@ -36,7 +40,7 @@ class UserManagementService:
             raise ResourceNotFoundError("User not found.", {"id": user_id})
         return user
 
-    def create_user(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_user(self, payload: dict[str, Any], *, require_email_verification: bool = False) -> dict[str, Any]:
         department_id = payload.get("departmentId") or payload.get("organizationId")
         self._validate_organization(department_id)
         self._validate_position(payload.get("positionId"))
@@ -48,21 +52,26 @@ class UserManagementService:
             email=str(payload["email"]),
         )
         try:
-            created = self.repository.create_user_with_credential(
-                user_values=self._to_user_values(payload),
+            return self.repository.create_user_with_credential(
+                user_values={
+                    **self._to_user_values(payload),
+                    "email_verification_required": int(require_email_verification),
+                },
                 password_hash=hash_password(payload["password"]),
                 password_algorithm=PASSWORD_ALGORITHM,
                 must_change_password=bool(payload.get("mustChangePassword", True)),
                 role_ids=role_ids,
             )
-            return self.get_user(created["id"])
         except DatabaseIntegrityError as exc:
             raise ConflictError("User identity already exists.") from exc
 
     def update_user(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        
         try:
-            self.get_user(user_id)
+            current = self.get_user(user_id)
+            if current["emailVerificationRequired"] or (
+                current["username"] == current["email"] and payload["username"] == current["username"]
+            ):
+                payload = {**payload, "username": payload["email"]}
             department_id = payload.get("departmentId") or payload.get("organizationId")
             self._validate_organization(department_id)
             self._validate_position(payload.get("positionId"))
@@ -99,7 +108,10 @@ class UserManagementService:
             raise
 
     def update_profile(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.get_user(user_id)
+        current = self.get_user(user_id)
+        identity = {"email": str(payload["email"])}
+        if current["username"] == current["email"]:
+            identity["username"] = identity["email"]
         self._validate_unique_identity(
             username="",
             email=str(payload["email"]),
@@ -110,7 +122,7 @@ class UserManagementService:
             user_id,
             {
                 "display_name": payload["displayName"],
-                "email": str(payload["email"]),
+                **identity,
                 "locale": payload["locale"],
                 "timezone": payload["timezone"],
             },

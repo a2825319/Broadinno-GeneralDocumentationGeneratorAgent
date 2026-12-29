@@ -6,6 +6,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+from src.shared.request_timing import measure_request_stage
 from src.features.report_generator.services.domain_report_service import ReportLLMTrace
 from .catalog import load_content_type_templates, load_document_type_templates, load_section_type_templates
 from .llm import _invoke_report_structured
@@ -141,6 +142,7 @@ def _route_purpose_strategy(state: PurposeWorkflowState) -> PurposeWorkflowState
     }}
 
 
+@measure_request_stage("plan_each_purpose")
 def _plan_each_purpose(state: PurposeWorkflowState) -> PurposeWorkflowState:
     templates = load_document_type_templates()
     sections = load_section_type_templates()
@@ -178,6 +180,7 @@ def _plan_each_purpose(state: PurposeWorkflowState) -> PurposeWorkflowState:
     return {"per_purpose": drafts, "traces": traces}
 
 
+@measure_request_stage("merge_purpose_sections")
 def _merge_purpose_sections(state: PurposeWorkflowState) -> PurposeWorkflowState:
     per_purpose = state["per_purpose"]
     traces = list(state["traces"])
@@ -235,6 +238,7 @@ def _merge_purpose_sections(state: PurposeWorkflowState) -> PurposeWorkflowState
     return {"plan": PurposeDocumentPlan(purposes=state["purposes"], sections=result), "traces": traces}
 
 
+@measure_request_stage("draft_unified_outline")
 def _draft_unified_outline(state: PurposeWorkflowState) -> PurposeWorkflowState:
     plan = state["plan"]
     traces = list(state["traces"])

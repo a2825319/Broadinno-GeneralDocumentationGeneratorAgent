@@ -40,6 +40,17 @@ MENU_ITEMS: tuple[MenuDefinition, ...] = (
         requiredPermissionCode="membership.read",
     ),
     MenuDefinition(
+        id="menu-report-usage",
+        code="MEMBERSHIP_REPORT_USAGE",
+        title="今日剩餘額度用量區",
+        parentId="menu-membership",
+        routePath="/membership/report-usage",
+        componentKey="MembershipReportUsagePage",
+        icon="Gauge",
+        sortOrder=15,
+        requiredPermissionCode="membership.read",
+    ),
+    MenuDefinition(
         id="menu-users",
         code="MEMBERSHIP_USERS",
         title="會員帳號",

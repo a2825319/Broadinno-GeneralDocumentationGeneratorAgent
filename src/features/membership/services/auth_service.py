@@ -3,13 +3,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from src.features.membership.core.exceptions import ForbiddenError, ResourceNotFoundError, UnauthorizedError, ValidationFailureError
+from src.features.membership.core.exceptions import ConflictError, MembershipError, ForbiddenError, ResourceNotFoundError, UnauthorizedError, ValidationFailureError
 from src.features.membership.core.jwt import decode_jwt, encode_jwt
 from src.features.membership.core.password import PASSWORD_ALGORITHM, hash_password, verify_password
 from src.features.membership.core.tokens import generate_opaque_token, hash_token
 from src.features.membership.core.time import utc_now_iso
 from src.features.membership.repositories.auth_repository import AuthRepository
+from src.features.membership.seeds.default_seed_data import REGISTERED_USER_ROLE_ID
 from src.features.membership.services.audit_service import AuditService
+from src.features.membership.services.registration_email import send_registration_email
+from src.features.membership.services.user_service import UserManagementService
 
 
 ACCESS_TOKEN_TTL_SECONDS = int(os.getenv("MEMBERSHIP_ACCESS_TOKEN_TTL_SECONDS", "900"))
@@ -27,6 +30,38 @@ class AuthService:
     def __init__(self, repository: AuthRepository | None = None):
         self.repository = repository or AuthRepository()
         self.audit = AuditService()
+
+    def register(
+        self, *, email: str, display_name: str, password: str,
+        ip_address: str, user_agent: str,
+    ) -> dict[str, Any]:
+        if os.getenv("MEMBERSHIP_REGISTRATION_ENABLED", "TRUE").strip().upper() != "TRUE":
+            raise ForbiddenError("目前未開放註冊。")
+        try:
+            user = UserManagementService().create_user({
+                "username": email,
+                "email": email,
+                "displayName": display_name,
+                "password": password,
+                "mustChangePassword": False,
+                "roleIds": [REGISTERED_USER_ROLE_ID],
+            }, require_email_verification=True)
+        except ConflictError as exc:
+            raise ConflictError("此電子信箱已被使用，請登入或申請補寄驗證信。") from exc
+        except ValidationFailureError as exc:
+            # The server selects the role. Never fall back to DEFAULT_USER.
+            raise ForbiddenError("目前未開放註冊，請聯絡管理員。") from exc
+        self.audit.record(
+            actor_user_id=user["id"],
+            action="auth.register",
+            resource_type="membership_user",
+            resource_id=user["id"],
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"module": "登入與帳號", "actionLabel": "會員註冊", "roleId": REGISTERED_USER_ROLE_ID},
+        )
+        sent = self._send_verification(user["id"], user["email"], ip_address)
+        return {"username": user["username"], "verificationSent": sent == "SENT"}
 
     def login(
         self,
@@ -51,7 +86,7 @@ class AuthService:
             )
             raise UnauthorizedError("Invalid username/email or password.")
         try:
-            self._assert_user_can_login(user)
+            self._assert_active(user)
         except Exception as exc:
             self.audit.record(
                 actor_user_id=user["id"],
@@ -79,6 +114,7 @@ class AuthService:
             )
             raise UnauthorizedError("Invalid username/email or password.")
 
+        self._assert_verified(user)
         refresh_token = generate_opaque_token()
         refresh_ttl = (
             REMEMBER_ME_REFRESH_TOKEN_TTL_SECONDS if remember_me else REFRESH_TOKEN_TTL_SECONDS
@@ -137,11 +173,7 @@ class AuthService:
         return {"loggedOut": True, "revoked": revoked}
 
     def me(self, access_token: str) -> dict[str, Any]:
-        payload = self._decode_and_validate_session(access_token)
-        user = self.repository.get_user_by_id(str(payload.get("sub") or ""))
-        if user is None:
-            raise UnauthorizedError("User not found.")
-        return self._auth_user(user)
+        return self._auth_user(self.authenticate_access_token(access_token))
 
     def forgot_password(
         self,
@@ -226,77 +258,61 @@ class AuthService:
         )
         return {"reset": True}
 
-    def request_email_verification(
-        self,
-        *,
-        access_token: str,
-        ip_address: str,
-        user_agent: str,
-    ) -> dict[str, Any]:
-        # TEMPORARY: 前端以紅字標示尚未完成，這是目前的權宜處理；完成寄信服務後應移除前後端標示。
-        # NOTE: 目前尚未串接實際寄信服務。這裡只建立 verification token、寫入通知 outbox，
-        # 並把 token 回傳給前端供開發測試；正式產品應改由 mail worker 寄出驗證連結。
-        payload = decode_jwt(access_token)
-        user_id = str(payload.get("sub") or "")
-        user = self.repository.get_user_by_id(user_id)
-        if user is None:
-            raise UnauthorizedError("User not found.")
+    def _send_verification(self, user_id: str, email: str, ip_address: str) -> str:
         token = generate_opaque_token()
-        self.repository.create_email_verification_token(
-            user_id=user_id,
-            token_hash=hash_token(token),
-            expires_at=self._future_iso(seconds=EMAIL_VERIFICATION_TTL_SECONDS),
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
+        digest = hash_token(token)
+        now = datetime.now(timezone.utc)
+        if not self.repository.reserve_verification_email(
+            user_id=user_id, email=email, token_hash=digest, ip_address=ip_address,
+            now=now.isoformat(), expires_at=(now + timedelta(seconds=EMAIL_VERIFICATION_TTL_SECONDS)).isoformat(),
+            cooldown=(now - timedelta(seconds=60)).isoformat(), window=(now - timedelta(hours=1)).isoformat(),
+        ):
+            return "LIMITED"
+        message_id = send_registration_email(email=email, token=token, ttl_seconds=EMAIL_VERIFICATION_TTL_SECONDS)
+        self.repository.record_verification_delivery(digest, message_id)
+        return "SENT" if message_id else "FAILED"
+
+    def request_email_verification(self, *, email: str, ip_address: str) -> dict[str, bool]:
+        user = self.repository.find_user_by_login(email)
+        if user and user["email"] == email and user["email_verification_required"] and not user["email_verified_at"]:
+            self._send_verification(user["id"], email, ip_address)
+        # Give the same response for unknown, inactive, verified or throttled addresses.
+        return {"accepted": True}
+
+    def resend_for_user(self, user_id: str, actor_id: str, ip_address: str) -> dict[str, bool]:
+        user = self.repository.get_user_by_id(user_id)
+        if not user:
+            raise ResourceNotFoundError("找不到會員。")
+        if not user["email_verification_required"] or user["email_verified_at"] or user["status"] != "ACTIVE":
+            raise ConflictError("僅能補寄給啟用中且尚待驗證的會員。")
+        result = self._send_verification(user_id, user["email"], ip_address)
         self.audit.record(
-            actor_user_id=user_id,
-            action="auth.email_verification.request",
-            resource_type="membership_user",
-            resource_id=user_id,
-            ip_address=ip_address,
-            user_agent=user_agent,
-            metadata={"module": "登入與帳號", "actionLabel": "Email驗證", "phase": "REQUEST"},
+            actor_user_id=actor_id, action="auth.email_verification.resend",
+            resource_type="membership_user", resource_id=user_id, ip_address=ip_address,
+            outcome="SUCCESS" if result == "SENT" else "FAILURE",
+            metadata={"module": "登入與帳號", "actionLabel": "補寄驗證信", "result": result},
         )
-        return {"accepted": True, "verificationToken": token}
+        if result == "LIMITED":
+            raise MembershipError("請間隔 60 秒再補寄，每小時最多 5 封。", "RESEND_LIMITED", 429)
+        if result == "FAILED":
+            raise MembershipError("寄送未成功，請檢查 Cloudflare 寄信設定後再試。", "EMAIL_SEND_FAILED", 502)
+        return {"accepted": True}
 
     def verify_email(self, *, token: str, ip_address: str = "", user_agent: str = "") -> dict[str, bool]:
-        token_row = self.repository.get_email_verification_token(hash_token(token))
-        if token_row is None:
+        user_id = self.repository.consume_verification_email(hash_token(token))
+        if not user_id:
             self.audit.record(
-                actor_user_id=None,
-                action="auth.email_verification.verify",
-                resource_type="membership_user",
-                outcome="FAILURE",
-                ip_address=ip_address,
-                user_agent=user_agent,
-                metadata={"module": "登入與帳號", "actionLabel": "Email驗證", "phase": "VERIFY", "reason": "INVALID_TOKEN"},
+                actor_user_id=None, action="auth.email_verification.verify",
+                resource_type="membership_user", outcome="FAILURE",
+                ip_address=ip_address, user_agent=user_agent,
+                metadata={"module": "登入與帳號", "actionLabel": "信箱驗證", "phase": "VERIFY", "reason": "INVALID_TOKEN"},
             )
-            raise ValidationFailureError("Invalid email verification token.")
-        if self._is_past(token_row["expires_at"]):
-            self.audit.record(
-                actor_user_id=None,
-                action="auth.email_verification.verify",
-                resource_type="membership_user",
-                resource_id=token_row["user_id"],
-                outcome="FAILURE",
-                ip_address=ip_address,
-                user_agent=user_agent,
-                metadata={"module": "登入與帳號", "actionLabel": "Email驗證", "phase": "VERIFY", "reason": "EXPIRED_TOKEN"},
-            )
-            raise ValidationFailureError("Email verification token expired.")
-        self.repository.mark_email_verified(
-            token_id=token_row["id"],
-            user_id=token_row["user_id"],
-        )
+            raise ValidationFailureError("驗證連結無效、已使用或已過期。請使用最新的驗證信，或申請補寄。")
         self.audit.record(
-            actor_user_id=None,
-            action="auth.email_verification.verify",
-            resource_type="membership_user",
-            resource_id=token_row["user_id"],
-            ip_address=ip_address,
-            user_agent=user_agent,
-            metadata={"module": "登入與帳號", "actionLabel": "Email驗證", "phase": "VERIFY"},
+            actor_user_id=None, action="auth.email_verification.verify",
+            resource_type="membership_user", resource_id=user_id,
+            ip_address=ip_address, user_agent=user_agent,
+            metadata={"module": "登入與帳號", "actionLabel": "信箱驗證"},
         )
         return {"verified": True}
 
@@ -382,6 +398,14 @@ class AuthService:
         }
 
     def _assert_user_can_login(self, user: dict[str, Any]) -> None:
+        self._assert_active(user)
+        self._assert_verified(user)
+
+    def _assert_verified(self, user: dict[str, Any]) -> None:
+        if user.get("email_verification_required") and not user.get("email_verified_at"):
+            raise MembershipError("請先點選註冊信中的連結，完成信箱驗證後再登入。", "EMAIL_VERIFICATION_REQUIRED", 403)
+
+    def _assert_active(self, user: dict[str, Any]) -> None:
         if user.get("status") != "ACTIVE":
             raise ForbiddenError("User account is inactive.")
         locked_until = user.get("locked_until")

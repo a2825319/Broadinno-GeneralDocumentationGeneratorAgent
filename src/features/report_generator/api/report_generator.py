@@ -3,13 +3,18 @@ import json
 import logging
 from queue import Empty, Queue
 from threading import Thread
+from time import perf_counter
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 
-from src.features.membership.core.auth_middleware import require_any_permission, require_permission
+from src.features.membership.core.auth_middleware import require_permission
+from src.features.membership.services.report_plan_service import request_upgrade
+from src.features.membership.core.exceptions import MembershipError
+from src.features.report_generator.services.report_quota import LIMITS, ReportActor, report_actor, reserve, usage_snapshot
 from src.shared.database.connection import DatabaseWriteConflict
+from src.shared.request_timing import elapsed_ms, error_fields, log_request_timing
 from src.features.report_generator.services.domain_report_service import (
     DOCX_MIME_TYPE,
 )
@@ -58,19 +63,41 @@ def _save_docx_trace(
         logger.exception("could not save DOCX graph trace")
 
 
+@report_generator_router.post("/api/report-generator/upgrade-request")
+def request_paid_plan(user: dict = Depends(require_permission("report-generator.create"))):
+    return {"upgradeRequestedAt": request_upgrade(user["id"])}
+
+
+@report_generator_router.get("/api/report-generator/plans")
+def get_report_plans():
+    return {"plans": LIMITS}
+
+
+@report_generator_router.get("/api/report-generator/usage")
+def get_report_usage(response: Response, actor: ReportActor = Depends(report_actor)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return usage_snapshot(actor)
+
+
 @report_generator_router.get("/api/report-generator/threads")
-def get_report_threads(user: dict = Depends(require_permission("report-generator.create"))):
-    return list_report_threads(user["id"])
+def get_report_threads(response: Response, actor: ReportActor = Depends(report_actor)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return list_report_threads(actor.id)
 
 
 @report_generator_router.post("/api/report-generator/threads/{thread_id}/messages")
 def post_report_thread_message(
     thread_id: str,
     command: ReportThreadMessageCommand,
-    user: dict = Depends(require_permission("report-generator.create")),
+    actor: ReportActor = Depends(report_actor),
 ):
+    started_at = perf_counter()
+    log_request_timing("report_thread_message_started", method="POST")
     try:
-        return add_report_thread_message(thread_id, user["id"], command)
+        with reserve(actor, "messages"):
+            return add_report_thread_message(thread_id, actor.id, command)
+    except MembershipError:
+        raise
     except PermissionError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (ReportThreadConflict, DatabaseWriteConflict) as error:
@@ -80,60 +107,71 @@ def post_report_thread_message(
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception as error:
-        logger.exception("report thread message failed")
+        log_request_timing(
+            "report_thread_message_failed", level="ERROR", method="POST", status=502,
+            stage=getattr(error, "_request_stage", "process_message"),
+            duration_ms=elapsed_ms(started_at), **error_fields(error, stack=True),
+            **getattr(error, "_report_llm", {}),
+        )
         raise HTTPException(status_code=502, detail="報告大綱整理失敗，請重試") from error
 
 
 @report_generator_router.delete("/api/report-generator/threads/{thread_id}")
 def remove_report_thread(
-    thread_id: str, user: dict = Depends(require_permission("report-generator.create"))
+    thread_id: str, actor: ReportActor = Depends(report_actor)
 ):
-    if not delete_report_thread(thread_id, user["id"]):
+    if not delete_report_thread(thread_id, actor.id):
         raise HTTPException(status_code=404, detail="報告對話不存在")
     return {"deleted": True}
+
+
+def _export(state: ReportThreadState, graph_trace: DocxGraphTrace, progress=None):
+    return export_current_draft(
+        document_type_id=state.documentTypeId,
+        plan=state.generalPlan,
+        outline=state.generalOutline,
+        purpose_plan=state.purposePlan,
+        purpose_outline=state.purposeOutline,
+        messages=state.messages,
+        llm_traces=state.llmTraces,
+        tool_usages=state.toolUsages,
+        use_sample_data=state.sourceMode != "user_data",
+        source_mode=state.sourceMode,
+        sample_selection=state.sampleSelection,
+        graph_trace=graph_trace,
+        progress_callback=progress,
+        outline_graph_nodes=state.outlineGraphNodes,
+        outline_graph_state_outputs=state.outlineGraphStateOutputs,
+    )
 
 
 @report_generator_router.post("/api/report-generator/threads/{thread_id}/generate")
 def generate_report_thread_document(
     thread_id: str,
     command: ReportThreadFinalizeCommand,
-    user: dict = Depends(require_permission("report-generator.create")),
+    actor: ReportActor = Depends(report_actor),
 ):
     thread = None
     graph_trace = DocxGraphTrace()
     try:
-        thread = get_report_thread(thread_id, user["id"], include_traces=True)
+        thread = get_report_thread(thread_id, actor.id, include_traces=True)
         if thread is None:
             raise HTTPException(status_code=404, detail="報告對話不存在")
         state = ReportThreadState.model_validate(thread)
-        report_bytes, filename = export_current_draft(
-            document_type_id=state.documentTypeId,
-            plan=state.generalPlan,
-            outline=state.generalOutline,
-            purpose_plan=state.purposePlan,
-            purpose_outline=state.purposeOutline,
-            messages=state.messages,
-            llm_traces=state.llmTraces,
-            tool_usages=state.toolUsages,
-            use_sample_data=state.sourceMode != "user_data",
-            source_mode=state.sourceMode,
-            sample_selection=state.sampleSelection,
-            graph_trace=graph_trace,
-            outline_graph_nodes=state.outlineGraphNodes,
-            outline_graph_state_outputs=state.outlineGraphStateOutputs,
-        )
-        _save_docx_trace(thread_id, user["id"], thread["updatedAt"], graph_trace)
+        with reserve(actor, "reports"):
+            report_bytes, filename = _export(state, graph_trace)
+        _save_docx_trace(thread_id, actor.id, thread["updatedAt"], graph_trace)
     except (InvalidReportRequest, ValueError) as error:
         if thread:
-            _save_docx_trace(thread_id, user["id"], thread["updatedAt"], graph_trace, str(error))
+            _save_docx_trace(thread_id, actor.id, thread["updatedAt"], graph_trace, str(error))
         raise HTTPException(status_code=422, detail=str(error)) from error
-    except HTTPException:
+    except (HTTPException, MembershipError):
         raise
     except Exception as error:
         logger.exception("report thread generation failed")
         if thread:
             _save_docx_trace(
-                thread_id, user["id"], thread["updatedAt"], graph_trace,
+                thread_id, actor.id, thread["updatedAt"], graph_trace,
                 "報告產生失敗，請確認服務設定後重試",
             )
         raise HTTPException(status_code=502, detail="報告產生失敗，請確認服務設定後重試") from error
@@ -148,74 +186,67 @@ def generate_report_thread_document(
 def stream_report_thread_document(
     thread_id: str,
     command: ReportThreadFinalizeCommand,
-    user: dict = Depends(require_permission("report-generator.create")),
+    actor: ReportActor = Depends(report_actor),
 ):
-    thread = get_report_thread(thread_id, user["id"], include_traces=True)
+    thread = get_report_thread(thread_id, actor.id, include_traces=True)
     if thread is None:
         raise HTTPException(status_code=404, detail="報告對話不存在")
     state = ReportThreadState.model_validate(thread)
 
-    def events():
-        event_queue: Queue[dict | None] = Queue()
+    event_queue: Queue[dict | None] = Queue()
 
-        def progress(percent: int, label: str) -> None:
-            event_queue.put({"type": "progress", "percent": percent, "label": label})
+    def progress(percent: int, label: str) -> None:
+        event_queue.put({"type": "progress", "percent": percent, "label": label})
 
-        def generate() -> None:
-            graph_trace = DocxGraphTrace(
-                on_node=lambda node: event_queue.put({"type": "graph_node", "node": node}),
+    def generate() -> None:
+        graph_trace = DocxGraphTrace(
+            on_node=lambda node: event_queue.put({"type": "graph_node", "node": node}),
+        )
+        try:
+            with reservation:
+                report_bytes, filename = _export(state, graph_trace, progress)
+            _save_docx_trace(thread_id, actor.id, thread["updatedAt"], graph_trace)
+            event_queue.put({
+                "type": "complete",
+                "filename": filename,
+                "graphNodes": graph_trace.nodes,
+                "contentBase64": base64.b64encode(report_bytes).decode("ascii"),
+            })
+        except (InvalidReportRequest, ValueError) as error:
+            message = str(error)
+            _save_docx_trace(
+                thread_id, actor.id, thread["updatedAt"], graph_trace, message,
             )
-            try:
-                report_bytes, filename = export_current_draft(
-                    document_type_id=state.documentTypeId,
-                    plan=state.generalPlan,
-                    outline=state.generalOutline,
-                    purpose_plan=state.purposePlan,
-                    purpose_outline=state.purposeOutline,
-                    messages=state.messages,
-                    llm_traces=state.llmTraces,
-                    tool_usages=state.toolUsages,
-                    use_sample_data=state.sourceMode != "user_data",
-                    source_mode=state.sourceMode,
-                    sample_selection=state.sampleSelection,
-                    progress_callback=progress,
-                    graph_trace=graph_trace,
-                    outline_graph_nodes=state.outlineGraphNodes,
-                    outline_graph_state_outputs=state.outlineGraphStateOutputs,
-                )
-                _save_docx_trace(thread_id, user["id"], thread["updatedAt"], graph_trace)
-                event_queue.put({
-                    "type": "complete",
-                    "filename": filename,
-                    "graphNodes": graph_trace.nodes,
-                    "contentBase64": base64.b64encode(report_bytes).decode("ascii"),
-                })
-            except (InvalidReportRequest, ValueError) as error:
-                message = str(error)
-                _save_docx_trace(
-                    thread_id, user["id"], thread["updatedAt"], graph_trace, message,
-                )
-                event_queue.put({
-                    "type": "error", "message": message,
-                    "graphNodes": graph_trace.nodes,
-                    "failedNode": graph_trace.failed_node,
-                })
-            except Exception:
-                logger.exception("report thread streaming generation failed")
-                message = "報告產生失敗，請確認服務設定後重試"
-                _save_docx_trace(
-                    thread_id, user["id"], thread["updatedAt"], graph_trace, message,
-                )
-                event_queue.put({
-                    "type": "error",
-                    "message": message,
-                    "graphNodes": graph_trace.nodes,
-                    "failedNode": graph_trace.failed_node,
-                })
-            finally:
-                event_queue.put(None)
+            event_queue.put({
+                "type": "error", "message": message,
+                "graphNodes": graph_trace.nodes,
+                "failedNode": graph_trace.failed_node,
+            })
+        except Exception:
+            logger.exception("report thread streaming generation failed")
+            message = "報告產生失敗，請確認服務設定後重試"
+            _save_docx_trace(
+                thread_id, actor.id, thread["updatedAt"], graph_trace, message,
+            )
+            event_queue.put({
+                "type": "error",
+                "message": message,
+                "graphNodes": graph_trace.nodes,
+                "failedNode": graph_trace.failed_node,
+            })
+        finally:
+            event_queue.put(None)
 
+    # Reserve before HTTP headers are sent. The worker owns the reservation,
+    # so disconnecting the stream cannot refund a completed report.
+    reservation = reserve(actor, "reports")
+    try:
         Thread(target=generate, daemon=True).start()
+    except Exception:
+        reservation.refund()
+        raise
+
+    def events():
         yield json.dumps({"type": "progress", "percent": 0, "label": "開始產生報告"}, ensure_ascii=False) + "\n"
         while True:
             try:
@@ -242,7 +273,7 @@ def content_disposition(filename: str) -> str:
 @report_generator_router.get(
     "/api/report-generator/quick-starts",
     response_model=list[ReportQuickStart],
-    dependencies=[Depends(require_permission("report-generator.create"))],
+    dependencies=[Depends(report_actor)],
 )
 def get_report_quick_starts(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -279,13 +310,7 @@ async def get_report_history(
 
 @report_generator_router.get(
     "/api/report-generator/history/{history_id}/dashboard",
-    dependencies=[
-        Depends(
-            require_any_permission(
-                ["report-generator.create", "report-generator.history"]
-            )
-        )
-    ],
+    dependencies=[Depends(require_permission("report-generator.history"))],
 )
 async def get_report_dashboard_item(history_id: int):
     dashboard = get_report_dashboard(history_id)

@@ -361,71 +361,98 @@ class AuthRepository:
                 [password_hash, password_algorithm, now, now, user_id],
             )
 
-    def create_email_verification_token(
-        self,
-        *,
-        user_id: str,
-        token_hash: str,
-        expires_at: str,
-        ip_address: str,
-        user_agent: str,
-    ) -> None:
-        now = utc_now_iso()
+    def reserve_verification_email(
+        self, *, user_id: str, email: str, token_hash: str, ip_address: str,
+        now: str, expires_at: str, cooldown: str, window: str,
+    ) -> bool:
+        # One current link per registration. Reserve the send and rotate the hash
+        # in a single statement so concurrent resend requests cannot both win.
         with membership_transaction() as connection:
-            connection.execute(
+            result = connection.execute(
                 """
-                INSERT INTO membership_email_verification_token (
-                    id, user_id, token_hash, expires_at, requested_ip_address, created_at, updated_at
+                INSERT INTO membership_email_verification_token AS current_mail (
+                    id, user_id, token_hash, expires_at, requested_ip_address, created_at, updated_at,
+                    recipient_email, delivery_status, window_start, send_count
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                SELECT 'signup-' || id, id, ?, ?, ?, ?, ?, email, 'SENDING', ?, 1
+                FROM membership_user
+                WHERE id = ? AND email = ? AND email_verification_required = 1
+                  AND email_verified_at IS NULL AND status = 'ACTIVE' AND deleted_at IS NULL
+                ON CONFLICT (id) DO UPDATE SET
+                    token_hash = excluded.token_hash, expires_at = excluded.expires_at,
+                    requested_ip_address = excluded.requested_ip_address,
+                    created_at = excluded.created_at, updated_at = excluded.updated_at,
+                    recipient_email = excluded.recipient_email, delivery_status = 'SENDING',
+                    verified_at = NULL, deleted_at = NULL, provider_message_id = NULL, sent_at = NULL,
+                    window_start = CASE WHEN current_mail.window_start <= ? OR current_mail.deleted_at IS NOT NULL
+                        THEN excluded.window_start ELSE current_mail.window_start END,
+                    send_count = CASE WHEN current_mail.window_start <= ? OR current_mail.deleted_at IS NOT NULL
+                        THEN 1 ELSE current_mail.send_count + 1 END
+                WHERE current_mail.deleted_at IS NOT NULL OR (
+                    current_mail.verified_at IS NULL AND current_mail.created_at <= ?
+                    AND (current_mail.window_start <= ? OR current_mail.send_count < 5)
+                )
                 """,
-                [str(uuid.uuid4()), user_id, token_hash, expires_at, ip_address, now, now],
+                [token_hash, expires_at, ip_address, now, now, now, user_id, email,
+                 window, window, cooldown, window],
             )
-            self._insert_notification(
-                connection,
-                template_code="AUTH_EMAIL_VERIFICATION",
-                recipient_user_id=user_id,
-                payload={"tokenHash": token_hash, "userAgent": user_agent},
-            )
+        return result.rowcount == 1
 
-    def get_email_verification_token(self, token_hash: str) -> dict[str, Any] | None:
-        connection = get_membership_connection()
-        try:
-            row = connection.execute(
-                """
-                SELECT *
-                FROM membership_email_verification_token
-                WHERE token_hash = ?
-                  AND verified_at IS NULL
-                  AND deleted_at IS NULL
-                """,
-                [token_hash],
-            ).fetchone()
-        finally:
-            connection.close()
-        return dict(row) if row else None
-
-    def mark_email_verified(self, *, token_id: str, user_id: str) -> None:
+    def record_verification_delivery(self, token_hash: str, message_id: str | None) -> None:
         now = utc_now_iso()
         with membership_transaction() as connection:
             connection.execute(
                 """
                 UPDATE membership_email_verification_token
-                SET verified_at = ?,
-                    updated_at = ?
-                WHERE id = ?
+                SET delivery_status = ?, provider_message_id = ?, sent_at = ?, updated_at = ?
+                WHERE token_hash = ? AND deleted_at IS NULL
                 """,
-                [now, now, token_id],
+                ["SENT" if message_id else "FAILED", message_id, now if message_id else None, now, token_hash],
             )
+
+    def consume_verification_email(self, token_hash: str) -> str | None:
+        with get_membership_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT user_id FROM membership_email_verification_token
+                WHERE token_hash = ? AND verified_at IS NULL AND deleted_at IS NULL
+                """,
+                [token_hash],
+            ).fetchone()
+        if not row:
+            return None
+        now = utc_now_iso()
+        user_id = row["user_id"]
+        with membership_transaction() as connection:
+            # Check the hash again at write time, including the recipient and expiry.
+            # A replay or racing resend cannot consume a different link.
             connection.execute(
                 """
-                UPDATE membership_user
-                SET email_verified_at = ?,
-                    updated_at = ?
-                WHERE id = ? AND deleted_at IS NULL
+                UPDATE membership_email_verification_token SET verified_at = ?, updated_at = ?
+                WHERE token_hash = ? AND verified_at IS NULL AND deleted_at IS NULL AND expires_at > ?
+                  AND id = 'signup-' || user_id AND EXISTS (
+                    SELECT 1 FROM membership_user u
+                    WHERE u.id = membership_email_verification_token.user_id
+                      AND u.email = membership_email_verification_token.recipient_email
+                      AND u.email_verified_at IS NULL AND u.email_verification_required = 1
+                      AND u.status = 'ACTIVE' AND u.deleted_at IS NULL
+                  )
                 """,
-                [now, now, user_id],
+                [now, now, token_hash, now],
             )
+            result = connection.execute(
+                """
+                UPDATE membership_user SET email_verified_at = ?, updated_at = ?
+                WHERE id = ? AND email_verified_at IS NULL AND email_verification_required = 1
+                  AND status = 'ACTIVE' AND deleted_at IS NULL AND EXISTS (
+                    SELECT 1 FROM membership_email_verification_token t
+                    WHERE t.user_id = membership_user.id AND t.recipient_email = membership_user.email
+                      AND t.token_hash = ? AND t.verified_at = ? AND t.deleted_at IS NULL
+                  )
+                """,
+                [now, now, user_id, token_hash, now],
+            )
+        return user_id if result.rowcount == 1 else None
 
     def list_sessions(self, user_id: str) -> list[dict[str, Any]]:
         connection = get_membership_connection()

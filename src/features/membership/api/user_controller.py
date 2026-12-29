@@ -4,7 +4,12 @@
 個人資料更新、密碼變更與管理員重設密碼等後台帳號維護功能。
 """
 
-from fastapi import Depends, Query, status
+from typing import Literal
+
+from fastapi import Depends, Query, Request, status
+
+from src.features.membership.api.auth_controller import request_ip
+from src.features.membership.services.auth_service import AuthService
 
 from src.features.membership.core.auth_middleware import require_any_permission, require_authenticated_user, require_permission
 from src.features.membership.api.base import create_membership_router
@@ -12,6 +17,7 @@ from src.features.membership.core.responses import ok
 from src.features.membership.schemas.common import StandardResponse
 from src.features.membership.schemas.user import (
     AdminResetPasswordCommand,
+    ReportPlanDecision,
     UserChangePasswordCommand,
     UserCreateCommand,
     UserListResponse,
@@ -22,6 +28,7 @@ from src.features.membership.schemas.user import (
     UserUpdateCommand,
 )
 from src.features.membership.services.user_service import UserManagementService
+from src.features.membership.services.report_plan_service import review_plan
 
 
 membership_user_router = create_membership_router(
@@ -46,6 +53,8 @@ async def list_users(
     status: str = Query(default=""),
     organizationId: str = Query(default=""),
     locked: bool | None = Query(default=None),
+    pendingUpgrade: bool = Query(default=False),
+    verification: Literal["", "pending", "verified", "failed"] = Query(default=""),
     _: dict = Depends(require_any_permission(["membership.read", "membership.user-roles"])),
 ):
     return ok(
@@ -56,6 +65,8 @@ async def list_users(
             status_filter=status,
             organization_id=organizationId,
             locked=locked,
+            pending_upgrade=pendingUpgrade,
+            verification=verification,
         )
     )
 
@@ -70,6 +81,11 @@ async def create_user(
     _: dict = Depends(require_permission("membership.write")),
 ):
     return ok(user_service().create_user(payload.model_dump()))
+
+
+@membership_user_router.post("/{user_id}/resend-verification", response_model=StandardResponse[dict[str, bool]])
+def resend_verification(user_id: str, request: Request, actor: dict = Depends(require_permission("membership.write"))):
+    return ok(AuthService().resend_for_user(user_id, actor["id"], request_ip(request)))
 
 
 @membership_user_router.get(
@@ -196,3 +212,13 @@ async def reset_user_password(
             must_change_password=payload.mustChangePassword,
         )
     )
+
+
+@membership_user_router.put("/{user_id}/report-plan", response_model=StandardResponse[UserResponse])
+def review_report_plan(
+    user_id: str,
+    payload: ReportPlanDecision,
+    admin: dict = Depends(require_permission("membership.write")),
+):
+    review_plan(admin["id"], user_id, payload)
+    return ok(user_service().get_user(user_id))

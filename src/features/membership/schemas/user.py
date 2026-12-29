@@ -52,7 +52,7 @@ class UserCreateCommand(BaseModel):
 class UserUpdateCommand(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    username: str = Field(min_length=3, max_length=64)
+    username: str = Field(min_length=3, max_length=254)
     email: str = Field(min_length=3, max_length=254)
     displayName: str = Field(min_length=1, max_length=100)
     employeeNo: str = Field(default="", max_length=50)
@@ -68,6 +68,8 @@ class UserUpdateCommand(BaseModel):
     @classmethod
     def normalize_username(cls, value: str) -> str:
         normalized = value.strip().lower()
+        if len(normalized) > 64 and "@" not in normalized:
+            raise ValueError("username is too long")
         if " " in normalized:
             raise ValueError("username cannot contain spaces")
         return normalized
@@ -118,7 +120,21 @@ class AdminResetPasswordCommand(BaseModel):
     mustChangePassword: bool = True
 
 
+class ReportPlanDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["APPROVE", "DECLINE", "DOWNGRADE"]
+    requestedAt: str | None = None
+
+
 class UserResponse(BaseModel):
+    emailVerificationRequired: bool
+    emailVerifiedAt: str | None
+    verificationDelivery: Literal["SENDING", "SENT", "FAILED"] | None
+    verificationSentAt: str | None
+    verificationExpiresAt: str | None
+    reportPlan: Literal["FREE", "PAID"]
+    reportUpgradeRequestedAt: str | None
     id: str
     username: str
     email: str

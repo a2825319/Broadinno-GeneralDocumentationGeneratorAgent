@@ -7,6 +7,7 @@ from src.features.membership.core.password import PASSWORD_ALGORITHM, hash_passw
 ROOT_ORG_ID = "org-root"
 SUPER_ADMIN_ROLE_ID = "role-super-admin"
 DEFAULT_USER_ROLE_ID = "role-default-user"
+REGISTERED_USER_ROLE_ID = "role-registered-user"
 SYSTEM_ADMIN_USER_ID = "user-system-admin"
 
 
@@ -91,6 +92,18 @@ def default_seed_data() -> dict[str, list[dict[str, object]]]:
                 "code": "DEFAULT_USER",
                 "name": "預設USER",
                 "description": "預設一般使用者角色，可使用授信 AI 助理與徵審報告產生器。",
+                "role_type": "USER",
+                "status": "ACTIVE",
+                "is_system": 1,
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": None,
+            },
+            {
+                "id": REGISTERED_USER_ROLE_ID,
+                "code": "REGISTERED_USER",
+                "name": "自助註冊會員",
+                "description": "所有自行註冊的帳號會自動取得此角色。預設可建立個人報告。",
                 "role_type": "USER",
                 "status": "ACTIVE",
                 "is_system": 1,
