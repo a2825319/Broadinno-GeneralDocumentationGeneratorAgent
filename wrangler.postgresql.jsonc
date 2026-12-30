@@ -13,7 +13,6 @@
   "vars": {
     "MEMBERSHIP_PUBLIC_ORIGIN": "https://demo.broadinno.com.tw",
     "CORS_ALLOW_ORIGINS": "https://demo.broadinno.com.tw",
-    "TURNSTILE_SECRET_KEY": "0x4AAAAAAHGz9Chqz0cvgK3TC98seY5_m8c"
   },
   "secrets": {
     "required": [
